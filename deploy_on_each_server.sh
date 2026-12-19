@@ -1,0 +1,1020 @@
+mkdir -p /etc/systemd/system/node_exporter.service.d /var/lib/node_exporter/textfile_collector /var/lib/node_exporter/state
+cp -a /etc/systemd/system/node_exporter.service.d/restart.conf /root/restart.conf.prev 2>/dev/null
+cp -a /usr/local/sbin/cpanel_prom_metrics.py /root/cpanel_prom_metrics.py.prev 2>/dev/null
+
+cat <<'EOF' > /etc/systemd/system/node_exporter.service.d/restart.conf
+[Unit]
+StartLimitIntervalSec=0
+
+[Service]
+Restart=always
+RestartSec=5
+ExecStart=
+ExecStart=/usr/local/bin/node_exporter --web.listen-address=:9100 --collector.systemd --collector.systemd.unit-include=(exim|dovecot|lsws|lshttpd|httpd|mysqld|mariadb|mysql|cpanel|cphulkd|cpdavd|cpanel_php_fpm|tailwatchd|queueprocd|dnsadmin|named|pdns|pure-ftpd|proftpd|crond|sshd|lfd|imunify360|imunify360-webshield|lvestats|ea-php[0-9]+-php-fpm|node_exporter|chronyd|rsyslog)[.]service --collector.processes --collector.textfile.directory=/var/lib/node_exporter/textfile_collector
+EOF
+
+systemctl daemon-reload
+systemctl restart node_exporter
+sleep 3
+if ! systemctl is-active --quiet node_exporter; then echo "node_exporter FAILED with new flags, rolling back"; cp -a /root/restart.conf.prev /etc/systemd/system/node_exporter.service.d/restart.conf; systemctl daemon-reload; systemctl restart node_exporter; fi
+
+cat <<'PYEOF' > /usr/local/sbin/cpanel_prom_metrics.py
+import fcntl
+import ipaddress
+import json
+import os
+import pwd
+import re
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+OUT_DIR = "/var/lib/node_exporter/textfile_collector"
+STATE_DIR = "/var/lib/node_exporter/state"
+
+SMTP_STATE_KEEP = 2000
+
+IMUNIFY_RESOLVED = {
+    "cleanup_done",
+    "cleanup_removed",
+    "restored_from_backup",
+}
+
+LFD_BLOCK_RE = re.compile(r"\*Blocked in csf\*(?:\s+for\s+(\d+)\s+secs)?\s*\[([A-Za-z0-9_]+)\]", re.IGNORECASE)
+LFD_LOGIN_WORDS = ("login", "authentication", "ssh", "imap", "pop3", "smtp", "cpanel", "webmail", "ftp")
+
+RBL_CACHE = os.path.join(STATE_DIR, "rbl_cache.json")
+RBL_INTERVAL = 1800
+RBL_TIMEOUT = 2.5
+RBL_WORKERS = 8
+RBL_RESOLVERS_FILE = "/etc/cpanel_rbl_resolvers"
+RBL_SPAMHAUS_KEY_FILE = "/etc/cpanel_rbl_spamhaus_key"
+RBL_LISTS = (
+    ("Spamhaus ZEN", "zen.spamhaus.org", None),
+    ("SpamCop", "bl.spamcop.net", None),
+    ("Barracuda", "b.barracudacentral.org", None),
+    ("UCEPROTECT L1", "dnsbl-1.uceprotect.net", None),
+    ("PSBL", "psbl.surriel.com", None),
+    ("Mailspike", "bl.mailspike.net", (2, 10, 11, 12, 13, 14)),
+)
+
+UNIT_MULT = {
+    "": 1.0,
+    "K": 1024.0,
+    "M": 1024.0 ** 2,
+    "G": 1024.0 ** 3,
+    "T": 1024.0 ** 4,
+    "P": 1024.0 ** 5,
+    "E": 1024.0 ** 6,
+}
+
+def esc(val):
+    return str(val).replace("\\", "\\\\").replace("\n", " ").replace('"', '\\"')
+
+def fmt_labels(labels):
+    if not labels:
+        return ""
+    inner = ",".join(f'{k}="{esc(v)}"' for k, v in labels.items())
+    return "{" + inner + "}"
+
+def add_metric(lines, name, value, labels=None):
+    lines.append(f"{name}{fmt_labels(labels)} {value}")
+
+def add_header(lines, name, mtype, help_text):
+    lines.append(f"# HELP {name} {help_text}")
+    lines.append(f"# TYPE {name} {mtype}")
+
+def write_prom(path, lines):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, path)
+
+def run_cmd(cmd, timeout=15):
+    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=timeout)
+    if res.returncode != 0:
+        raise RuntimeError(f"{cmd[0]} rc={res.returncode}: {res.stderr.strip()[:200]}")
+    return res.stdout
+
+def parse_num(val):
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        return 1.0 if val else 0.0
+    if isinstance(val, (int, float)):
+        return float(val)
+    s = str(val).strip().replace(",", "")
+    if not s or s.lower() in ("unlimited", "none", "-", "n/a", "null"):
+        return None
+    m = re.match(r"^([0-9]+(?:\.[0-9]+)?)\s*([KMGTPE]?)(?:i?B)?(?:/s)?$", s, re.IGNORECASE)
+    if not m:
+        return None
+    num = float(m.group(1))
+    unit = m.group(2).upper()
+    return num * UNIT_MULT[unit]
+
+def parse_mb_to_bytes(val):
+    if val is None:
+        return None
+    if isinstance(val, (int, float)):
+        return float(val) * 1024.0 * 1024.0
+    s = str(val).strip().replace(",", "")
+    if not s or s.lower() in ("unlimited", "none", "-", "n/a", "null"):
+        return None
+    if re.match(r"^[0-9]+(?:\.[0-9]+)?$", s):
+        return float(s) * 1024.0 * 1024.0
+    return parse_num(s)
+
+def load_state(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+def save_state(path, data):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f)
+    os.replace(tmp, path)
+
+def read_new_lines(log_path, state_entry):
+    st = os.stat(log_path)
+    inode = st.st_ino
+    size = st.st_size
+    if not state_entry.get("inode"):
+        state_entry["inode"] = inode
+        state_entry["offset"] = size
+        return []
+    offset = state_entry.get("offset", 0)
+    if state_entry.get("inode") != inode or size < offset:
+        offset = 0
+    lines = []
+    new_offset = offset
+    if size > offset:
+        with open(log_path, "rb") as f:
+            f.seek(offset)
+            raw = f.read()
+        last_nl = raw.rfind(b"\n")
+        if last_nl != -1:
+            new_offset = offset + last_nl + 1
+            lines = raw[:last_nl + 1].decode("utf-8", errors="ignore").splitlines()
+    state_entry["inode"] = inode
+    state_entry["offset"] = new_offset
+    return lines
+
+def load_userdomains():
+    mapping = {}
+    try:
+        with open("/etc/userdomains", "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                if ":" in line:
+                    dom, user = line.split(":", 1)
+                    dom = dom.strip().lower()
+                    user = user.strip()
+                    if dom and dom != "*" and user and user != "nobody":
+                        mapping[dom] = user
+    except OSError:
+        pass
+    return mapping
+
+def collect_exim_queue(lines):
+    exim_bin = shutil.which("exim") or "/sbin/exim"
+    exiqgrep_bin = shutil.which("exiqgrep") or "/sbin/exiqgrep"
+    if not os.path.isfile(exim_bin):
+        return
+    total = int(run_cmd([exim_bin, "-bpc"], timeout=10).strip() or "0")
+    add_header(lines, "cpanel_exim_queue_total", "gauge", "Total messages in Exim queue")
+    add_metric(lines, "cpanel_exim_queue_total", total)
+    frozen = None
+    if total == 0:
+        frozen = 0
+    elif total < 20000 and os.path.isfile(exiqgrep_bin):
+        out = run_cmd([exiqgrep_bin, "-z", "-c"], timeout=20).strip()
+        m = re.search(r"(\d+)", out)
+        frozen = int(m.group(1)) if m else 0
+    if frozen is not None:
+        add_header(lines, "cpanel_exim_queue_frozen", "gauge", "Frozen messages in Exim queue")
+        add_metric(lines, "cpanel_exim_queue_frozen", frozen)
+        add_header(lines, "cpanel_exim_queue_active", "gauge", "Active messages in Exim queue")
+        add_metric(lines, "cpanel_exim_queue_active", max(0, total - frozen))
+
+def collect_exim_log(lines, state):
+    if not os.path.isfile("/var/log/exim_mainlog"):
+        return
+    exim_state = state.setdefault("exim", {"inode": 0, "offset": 0, "counters": {}, "user_sent": {}, "smtp_sent": {}})
+    counters = exim_state.setdefault("counters", {})
+    user_sent = exim_state.setdefault("user_sent", {})
+    smtp_sent = exim_state.setdefault("smtp_sent", {})
+    for k in ("accepted", "delivered", "deferred", "failed", "bounces_in", "rejected", "auth_failed_535"):
+        counters.setdefault(k, 0)
+    new_lines = read_new_lines("/var/log/exim_mainlog", exim_state)
+    if new_lines:
+        udoms = load_userdomains()
+        for line in new_lines:
+            if " <= " in line:
+                counters["accepted"] += 1
+                parts = line.split()
+                try:
+                    idx = parts.index("<=")
+                    sender = parts[idx + 1] if idx + 1 < len(parts) else ""
+                except ValueError:
+                    sender = ""
+                if sender == "<>":
+                    counters["bounces_in"] += 1
+                else:
+                    local_u = ""
+                    for tok in parts:
+                        if tok.startswith(("A=dovecot_login:", "A=dovecot_plain:", "A=courier_login:", "A=courier_plain:")):
+                            acct = tok.split(":", 1)[1].lower()
+                            if acct:
+                                smtp_sent[acct] = smtp_sent.get(acct, 0) + 1
+                        elif tok.startswith("U=") and not local_u:
+                            local_u = tok[2:]
+                    matched_user = ""
+                    if "@" in sender:
+                        dom = sender.rsplit("@", 1)[1].strip("<>.,;").lower()
+                        matched_user = udoms.get(dom, "")
+                    if not matched_user and local_u and local_u not in ("mailnull", "root", "exim"):
+                        matched_user = local_u
+                    if matched_user:
+                        user_sent[matched_user] = user_sent.get(matched_user, 0) + 1
+            elif " => " in line:
+                counters["delivered"] += 1
+            elif " == " in line:
+                counters["deferred"] += 1
+            elif " ** " in line:
+                counters["failed"] += 1
+            if "rejected " in line:
+                counters["rejected"] += 1
+            low = line.lower()
+            if "authenticator failed" in low or "535 incorrect authentication" in low:
+                counters["auth_failed_535"] += 1
+    if len(smtp_sent) > SMTP_STATE_KEEP:
+        keep = sorted(smtp_sent.items(), key=lambda x: x[1], reverse=True)[:SMTP_STATE_KEEP]
+        smtp_sent.clear()
+        smtp_sent.update(keep)
+    add_header(lines, "cpanel_exim_events_total", "counter", "Exim mainlog event counts")
+    for k, v in sorted(counters.items()):
+        add_metric(lines, "cpanel_exim_events_total", v, {"event": k})
+    add_header(lines, "cpanel_exim_sent_by_user_total", "counter", "Emails accepted per cPanel user")
+    for u, v in sorted(user_sent.items(), key=lambda x: x[1], reverse=True):
+        add_metric(lines, "cpanel_exim_sent_by_user_total", v, {"user": u})
+    add_header(lines, "cpanel_exim_smtp_auth_sent_total", "counter", "Top 40 SMTP-authenticated sender accounts")
+    for acct, v in sorted(smtp_sent.items(), key=lambda x: x[1], reverse=True)[:40]:
+        add_metric(lines, "cpanel_exim_smtp_auth_sent_total", v, {"account": acct})
+
+def collect_litespeed(lines):
+    if not os.path.isdir("/tmp/lshttpd"):
+        return
+    seen_real = set()
+    files = []
+    for name in os.listdir("/tmp/lshttpd"):
+        if name == ".rtreport" or re.match(r"^\.rtreport\.\d+$", name):
+            full = os.path.join("/tmp/lshttpd", name)
+            real = os.path.realpath(full)
+            if real not in seen_real and os.path.isfile(real):
+                seen_real.add(real)
+                files.append(real)
+    if not files:
+        return
+    totals = {}
+    req_global = {}
+    vhosts = {}
+    for fp in files:
+        with open(fp, "r", encoding="utf-8", errors="ignore") as f:
+            content = f.read()
+        for raw_line in content.splitlines():
+            line = raw_line.strip()
+            if line.startswith("BPS_IN:") or line.startswith("MAXCONN:"):
+                for k, v in re.findall(r"([A-Z_]+):\s*([0-9.]+)", line):
+                    totals[k] = totals.get(k, 0.0) + float(v)
+            elif line.startswith("REQ_RATE ["):
+                m = re.match(r"^REQ_RATE \[(.*?)\]:\s*(.*)$", line)
+                if not m:
+                    continue
+                vh, rest = m.group(1), m.group(2)
+                kv = {k: float(v) for k, v in re.findall(r"([A-Z_]+):\s*([0-9.]+)", rest)}
+                if vh == "":
+                    for k, v in kv.items():
+                        req_global[k] = req_global.get(k, 0.0) + v
+                else:
+                    clean = vh[5:] if vh.startswith("APVH_") else vh
+                    clean = re.sub(r":\d+$", "", clean)
+                    entry = vhosts.setdefault(clean, {"req_processing": 0.0, "req_per_sec": 0.0, "tot_reqs": 0.0})
+                    entry["req_processing"] += kv.get("REQ_PROCESSING", 0.0)
+                    entry["req_per_sec"] += kv.get("REQ_PER_SEC", 0.0)
+                    entry["tot_reqs"] += kv.get("TOT_REQS", 0.0)
+    add_header(lines, "cpanel_litespeed_workers", "gauge", "Number of LiteSpeed rtreport worker files")
+    add_metric(lines, "cpanel_litespeed_workers", len(files))
+    for key, metric in (
+        ("BPS_IN", "cpanel_litespeed_bps_in"),
+        ("BPS_OUT", "cpanel_litespeed_bps_out"),
+        ("SSL_BPS_IN", "cpanel_litespeed_ssl_bps_in"),
+        ("SSL_BPS_OUT", "cpanel_litespeed_ssl_bps_out"),
+        ("MAXCONN", "cpanel_litespeed_max_connections"),
+        ("MAXSSL_CONN", "cpanel_litespeed_max_ssl_connections"),
+        ("PLAINCONN", "cpanel_litespeed_plain_connections"),
+        ("SSLCONN", "cpanel_litespeed_ssl_connections"),
+        ("IDLECONN", "cpanel_litespeed_idle_connections"),
+        ("AVAILCONN", "cpanel_litespeed_avail_connections"),
+        ("AVAILSSL", "cpanel_litespeed_avail_ssl_connections"),
+    ):
+        if key in totals:
+            add_header(lines, metric, "gauge", f"LiteSpeed {key} from .rtreport")
+            add_metric(lines, metric, totals[key])
+    for key, metric, mtype in (
+        ("REQ_PROCESSING", "cpanel_litespeed_req_processing", "gauge"),
+        ("REQ_PER_SEC", "cpanel_litespeed_req_per_sec", "gauge"),
+        ("TOT_REQS", "cpanel_litespeed_requests_total", "counter"),
+        ("PUB_CACHE_HITS_PER_SEC", "cpanel_litespeed_pub_cache_hits_per_sec", "gauge"),
+        ("TOTAL_PUB_CACHE_HITS", "cpanel_litespeed_pub_cache_hits_total", "counter"),
+        ("PRIVATE_CACHE_HITS_PER_SEC", "cpanel_litespeed_private_cache_hits_per_sec", "gauge"),
+        ("TOTAL_PRIVATE_CACHE_HITS", "cpanel_litespeed_private_cache_hits_total", "counter"),
+        ("STATIC_HITS_PER_SEC", "cpanel_litespeed_static_hits_per_sec", "gauge"),
+        ("TOTAL_STATIC_HITS", "cpanel_litespeed_static_hits_total", "counter"),
+    ):
+        if key in req_global:
+            add_header(lines, metric, mtype, f"LiteSpeed {key} from .rtreport")
+            add_metric(lines, metric, req_global[key])
+    top_vh = sorted(vhosts.items(), key=lambda x: (x[1]["req_per_sec"], x[1]["req_processing"], x[1]["tot_reqs"]), reverse=True)[:25]
+    add_header(lines, "cpanel_litespeed_vhost_req_per_sec", "gauge", "Requests per second for top 25 active LiteSpeed vhosts")
+    add_header(lines, "cpanel_litespeed_vhost_req_processing", "gauge", "Active processing requests for top 25 active LiteSpeed vhosts")
+    for vh, stats in top_vh:
+        add_metric(lines, "cpanel_litespeed_vhost_req_per_sec", round(stats["req_per_sec"], 2), {"vhost": vh})
+        add_metric(lines, "cpanel_litespeed_vhost_req_processing", int(stats["req_processing"]), {"vhost": vh})
+
+def count_lsphp_workers(procs):
+    parents = {ppid for _, ppid, _ in procs}
+    users = {}
+    for pid, _, user in procs:
+        if pid in parents:
+            continue
+        users[user] = users.get(user, 0) + 1
+    return users
+
+def collect_php_workers(lines):
+    fpm_pools = {}
+    lsphp_procs = []
+    fpm_total = 0
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                raw = f.read()
+            if not raw:
+                continue
+            parts = raw.decode("utf-8", errors="ignore").split("\x00")
+            cmd0 = parts[0]
+            if "php-fpm: pool " in cmd0 and "master process" not in cmd0:
+                pool = cmd0.split("php-fpm: pool ", 1)[1].strip()
+                fpm_total += 1
+                fpm_pools[pool] = fpm_pools.get(pool, 0) + 1
+            elif os.path.basename(cmd0).startswith("lsphp"):
+                uid = None
+                ppid = None
+                with open(f"/proc/{pid}/status", "r", encoding="utf-8", errors="ignore") as sf:
+                    for sline in sf:
+                        if sline.startswith("PPid:"):
+                            ppid = int(sline.split()[1])
+                        elif sline.startswith("Uid:"):
+                            uid = int(sline.split()[1])
+                if uid is not None:
+                    try:
+                        user = pwd.getpwuid(uid).pw_name
+                    except KeyError:
+                        user = str(uid)
+                    lsphp_procs.append((int(pid), ppid, user))
+        except (FileNotFoundError, PermissionError, ProcessLookupError, ValueError):
+            continue
+    lsphp_users = count_lsphp_workers(lsphp_procs)
+    lsphp_total = sum(lsphp_users.values())
+    add_header(lines, "cpanel_php_workers_total", "gauge", "Total busy PHP worker processes")
+    add_metric(lines, "cpanel_php_workers_total", fpm_total, {"type": "php-fpm"})
+    add_metric(lines, "cpanel_php_workers_total", lsphp_total, {"type": "lsphp"})
+    add_header(lines, "cpanel_php_fpm_workers", "gauge", "Active PHP-FPM workers per pool")
+    for pool, cnt in sorted(fpm_pools.items(), key=lambda x: x[1], reverse=True)[:30]:
+        add_metric(lines, "cpanel_php_fpm_workers", cnt, {"pool": pool})
+    add_header(lines, "cpanel_lsphp_workers", "gauge", "Active LSPHP workers per user, idle parent processes excluded")
+    for user, cnt in sorted(lsphp_users.items(), key=lambda x: x[1], reverse=True)[:30]:
+        add_metric(lines, "cpanel_lsphp_workers", cnt, {"user": user})
+
+def classify_lfd_line(line, events, blocks):
+    low = line.lower()
+    if "exim syntax errors" in low:
+        events["exim_syntax_error"] += 1
+    if "*whm/cpanel root access*" in low:
+        events["whm_root_access"] += 1
+    if "*ssh login*" in low:
+        events["ssh_login"] += 1
+    m = LFD_BLOCK_RE.search(line)
+    if m:
+        kind = "temp" if m.group(1) else "perm"
+        trigger = m.group(2).upper()
+        events["block_" + kind] += 1
+        key = trigger + "|" + kind
+        blocks[key] = blocks.get(key, 0) + 1
+        if trigger == "LF_MODSEC":
+            events["modsec_block"] += 1
+        elif trigger in ("CT_LIMIT", "CT_PORTS"):
+            events["conn_limit_block"] += 1
+        elif trigger == "PS_LIMIT":
+            events["portscan_block"] += 1
+        elif trigger == "LF_DISTATTACK" or trigger.startswith("LF_DIST"):
+            events["dist_attack_block"] += 1
+    if "failed" in low and any(w in low for w in LFD_LOGIN_WORDS):
+        events["failed_login"] += 1
+
+def collect_csf_lfd(lines, state):
+    deny_count = 0
+    if os.path.isfile("/etc/csf/csf.deny"):
+        with open("/etc/csf/csf.deny", "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                if re.match(r"^[0-9a-fA-F]", line):
+                    deny_count += 1
+    temp_count = 0
+    if os.path.isfile("/etc/csf/csf.tempban"):
+        with open("/etc/csf/csf.tempban", "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                s = line.strip()
+                if s and not s.startswith("#"):
+                    temp_count += 1
+    add_header(lines, "cpanel_csf_deny_entries", "gauge", "Active permanent IP entries in csf.deny")
+    add_metric(lines, "cpanel_csf_deny_entries", deny_count)
+    add_header(lines, "cpanel_csf_tempban_entries", "gauge", "Active temporary bans in csf.tempban")
+    add_metric(lines, "cpanel_csf_tempban_entries", temp_count)
+    lfd_state = state.setdefault("lfd", {"inode": 0, "offset": 0, "events": {}, "blocks": {}})
+    events = lfd_state.setdefault("events", {})
+    blocks = lfd_state.setdefault("blocks", {})
+    for k in ("block_perm", "block_temp", "failed_login", "whm_root_access", "ssh_login", "exim_syntax_error",
+              "modsec_block", "conn_limit_block", "portscan_block", "dist_attack_block"):
+        events.setdefault(k, 0)
+    if os.path.isfile("/var/log/lfd.log"):
+        for line in read_new_lines("/var/log/lfd.log", lfd_state):
+            classify_lfd_line(line, events, blocks)
+    add_header(lines, "cpanel_lfd_events_total", "counter", "LFD log event counts")
+    for k, v in sorted(events.items()):
+        add_metric(lines, "cpanel_lfd_events_total", v, {"event": k})
+    add_header(lines, "cpanel_lfd_blocks_total", "counter", "LFD blocks by trigger and kind")
+    for key, v in sorted(blocks.items()):
+        trigger, kind = key.split("|", 1)
+        add_metric(lines, "cpanel_lfd_blocks_total", v, {"trigger": trigger, "kind": kind})
+
+def collect_lve(lines):
+    lve_bin = shutil.which("lveinfo") or "/sbin/lveinfo"
+    if not os.path.isfile(lve_bin):
+        return
+    raw = run_cmd([lve_bin, "--period", "5m", "--limit", "0", "--json"], timeout=30)
+    data = json.loads(raw)
+    if isinstance(data, dict):
+        rows = data.get("data") or data.get("items") or data.get("lves") or data.get("results") or []
+    elif isinstance(data, list):
+        rows = data
+    else:
+        rows = []
+    fault_totals = {"ep": 0, "pmem": 0, "vmem": 0, "nproc": 0, "cpu": 0, "io": 0, "iops": 0}
+    user_faults = []
+    cpu_rows = []
+    ep_rows = []
+    pmem_rows = []
+    reported = 0
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        rm = {str(k).lower(): v for k, v in row.items()}
+        uid_val = rm.get("id")
+        if uid_val is None:
+            continue
+        uid_str = str(uid_val).strip()
+        try:
+            user = pwd.getpwuid(int(uid_str)).pw_name
+        except (ValueError, KeyError):
+            user = uid_str
+        reported += 1
+        for res_key, col_key in (
+            ("ep", "epf"),
+            ("pmem", "pmemf"),
+            ("vmem", "vmemf"),
+            ("nproc", "nprocf"),
+            ("cpu", "cpuf"),
+            ("io", "iof"),
+            ("iops", "iopsf"),
+        ):
+            val = parse_num(rm.get(col_key))
+            if val is not None and val > 0:
+                iv = int(val)
+                fault_totals[res_key] += iv
+                user_faults.append((user, uid_str, res_key, iv))
+        acpu = parse_num(rm.get("acpu"))
+        lcpu = parse_num(rm.get("lcpu"))
+        if acpu is not None:
+            cpu_rows.append((user, uid_str, acpu, lcpu))
+        mep = parse_num(rm.get("mep"))
+        lep = parse_num(rm.get("lep"))
+        if mep is not None:
+            ep_rows.append((user, uid_str, mep, lep))
+        apmem = parse_num(rm.get("apmem"))
+        lpmem = parse_num(rm.get("lpmem"))
+        if apmem is not None:
+            pmem_rows.append((user, uid_str, apmem, lpmem))
+    if rows and reported == 0:
+        raise RuntimeError(f"unexpected lveinfo json keys: {list(rows[0].keys())[:10]}")
+    add_header(lines, "cpanel_lve_users_reported", "gauge", "Number of LVE accounts returned by lveinfo 5m window")
+    add_metric(lines, "cpanel_lve_users_reported", reported)
+    add_header(lines, "cpanel_lve_faults_total_5m", "gauge", "Total CloudLinux LVE faults across accounts in last 5m")
+    for k, v in sorted(fault_totals.items()):
+        add_metric(lines, "cpanel_lve_faults_total_5m", v, {"resource": k})
+    add_header(lines, "cpanel_lve_faults_5m", "gauge", "Non-zero CloudLinux LVE faults per account in last 5m")
+    for user, uid_str, res_key, iv in user_faults:
+        add_metric(lines, "cpanel_lve_faults_5m", iv, {"user": user, "uid": uid_str, "resource": res_key})
+    add_header(lines, "cpanel_lve_cpu_avg_5m", "gauge", "CloudLinux LVE average CPU in last 5m")
+    add_header(lines, "cpanel_lve_cpu_limit", "gauge", "CloudLinux LVE CPU limit")
+    for user, uid_str, acpu, lcpu in cpu_rows:
+        add_metric(lines, "cpanel_lve_cpu_avg_5m", acpu, {"user": user, "uid": uid_str})
+        if lcpu is not None:
+            add_metric(lines, "cpanel_lve_cpu_limit", lcpu, {"user": user, "uid": uid_str})
+    add_header(lines, "cpanel_lve_ep_max_5m", "gauge", "CloudLinux LVE peak entry processes in last 5m")
+    add_header(lines, "cpanel_lve_ep_limit", "gauge", "CloudLinux LVE entry process limit")
+    for user, uid_str, mep, lep in ep_rows:
+        add_metric(lines, "cpanel_lve_ep_max_5m", mep, {"user": user, "uid": uid_str})
+        if lep is not None:
+            add_metric(lines, "cpanel_lve_ep_limit", lep, {"user": user, "uid": uid_str})
+    add_header(lines, "cpanel_lve_pmem_avg_bytes_5m", "gauge", "CloudLinux LVE average physical memory in last 5m")
+    add_header(lines, "cpanel_lve_pmem_limit_bytes", "gauge", "CloudLinux LVE physical memory limit")
+    for user, uid_str, apmem, lpmem in pmem_rows:
+        add_metric(lines, "cpanel_lve_pmem_avg_bytes_5m", apmem, {"user": user, "uid": uid_str})
+        if lpmem is not None:
+            add_metric(lines, "cpanel_lve_pmem_limit_bytes", lpmem, {"user": user, "uid": uid_str})
+
+def summarize_imunify(data):
+    if isinstance(data, dict):
+        items = data.get("items")
+        listed = data.get("max_count")
+        agent_count = data.get("malicious_count")
+    else:
+        items = data
+        listed = None
+        agent_count = None
+    if not isinstance(items, list):
+        items = []
+    if listed is None:
+        listed = len(items)
+    by_status = {}
+    unresolved = 0
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        st = str(it.get("status") or "unknown")
+        by_status[st] = by_status.get(st, 0) + 1
+        if st not in IMUNIFY_RESOLVED:
+            unresolved += 1
+    return {
+        "listed": int(listed),
+        "fetched": len(items),
+        "unresolved": unresolved,
+        "by_status": by_status,
+        "agent_count": agent_count,
+    }
+
+def collect_imunify360(lines):
+    im_bin = shutil.which("imunify360-agent") or "/bin/imunify360-agent"
+    if not os.path.isfile(im_bin):
+        return
+    raw = run_cmd([im_bin, "malware", "malicious", "list", "--json", "--limit", "100000"], timeout=90)
+    s = summarize_imunify(json.loads(raw))
+    add_header(lines, "cpanel_imunify360_malicious_files", "gauge", "Imunify360 malicious files not yet cleaned or removed")
+    add_metric(lines, "cpanel_imunify360_malicious_files", s["unresolved"])
+    add_header(lines, "cpanel_imunify360_listed_total", "gauge", "All entries in the Imunify360 malicious list, history included")
+    add_metric(lines, "cpanel_imunify360_listed_total", s["listed"])
+    add_header(lines, "cpanel_imunify360_files_by_status", "gauge", "Imunify360 malicious list entries by status")
+    for st, cnt in sorted(s["by_status"].items()):
+        add_metric(lines, "cpanel_imunify360_files_by_status", cnt, {"status": st})
+    if isinstance(s["agent_count"], (int, float)):
+        add_header(lines, "cpanel_imunify360_agent_malicious_count", "gauge", "malicious_count field reported by imunify360-agent")
+        add_metric(lines, "cpanel_imunify360_agent_malicious_count", s["agent_count"])
+    if s["fetched"] < s["listed"]:
+        raise RuntimeError(f"imunify returned {s['fetched']} of {s['listed']} entries")
+
+def collect_quotas(lines):
+    whm_bin = "/usr/local/cpanel/bin/whmapi1"
+    if not os.path.isfile(whm_bin):
+        return
+    raw = run_cmd([whm_bin, "--output=json", "listaccts"], timeout=45)
+    data = json.loads(raw)
+    accts = data.get("data", {}).get("acct", [])
+    total = 0
+    suspended = 0
+    disk_used_rows = []
+    disk_lim_rows = []
+    ino_used_rows = []
+    ino_lim_rows = []
+    susp_rows = []
+    for a in accts:
+        user = a.get("user")
+        if not user:
+            continue
+        total += 1
+        is_susp = 1 if int(a.get("suspended", 0) or 0) else 0
+        suspended += is_susp
+        susp_rows.append((user, is_susp))
+        du = parse_mb_to_bytes(a.get("diskused"))
+        dl = parse_mb_to_bytes(a.get("disklimit"))
+        if du is not None:
+            disk_used_rows.append((user, du))
+        if dl is not None and dl > 0:
+            disk_lim_rows.append((user, dl))
+        iu = parse_num(a.get("inodesused"))
+        il = parse_num(a.get("inodeslimit"))
+        if iu is not None:
+            ino_used_rows.append((user, iu))
+        if il is not None and il > 0:
+            ino_lim_rows.append((user, il))
+    add_header(lines, "cpanel_accounts_total", "gauge", "Total cPanel accounts")
+    add_metric(lines, "cpanel_accounts_total", total)
+    add_header(lines, "cpanel_accounts_suspended_total", "gauge", "Total suspended cPanel accounts")
+    add_metric(lines, "cpanel_accounts_suspended_total", suspended)
+    add_header(lines, "cpanel_account_suspended", "gauge", "Whether cPanel account is suspended")
+    for user, v in susp_rows:
+        add_metric(lines, "cpanel_account_suspended", v, {"user": user})
+    add_header(lines, "cpanel_account_disk_used_bytes", "gauge", "cPanel account disk usage in bytes")
+    for user, v in disk_used_rows:
+        add_metric(lines, "cpanel_account_disk_used_bytes", v, {"user": user})
+    add_header(lines, "cpanel_account_disk_limit_bytes", "gauge", "Finite cPanel account disk quota in bytes")
+    for user, v in disk_lim_rows:
+        add_metric(lines, "cpanel_account_disk_limit_bytes", v, {"user": user})
+    add_header(lines, "cpanel_account_inodes_used", "gauge", "cPanel account inode usage")
+    for user, v in ino_used_rows:
+        add_metric(lines, "cpanel_account_inodes_used", v, {"user": user})
+    add_header(lines, "cpanel_account_inodes_limit", "gauge", "Finite cPanel account inode quota")
+    for user, v in ino_lim_rows:
+        add_metric(lines, "cpanel_account_inodes_limit", v, {"user": user})
+
+def public_ipv4(val):
+    try:
+        ip = ipaddress.ip_address(str(val).strip())
+    except ValueError:
+        return None
+    if ip.version != 4 or not ip.is_global:
+        return None
+    return str(ip)
+
+def read_text(path):
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+def rbl_sending_ips():
+    main = read_text("/var/cpanel/mainip").strip()
+    if not main:
+        m = re.search(r"^ADDR\s+(\S+)", read_text("/etc/wwwacct.conf"), re.MULTILINE)
+        main = m.group(1) if m else ""
+    nat = {}
+    for line in read_text("/var/cpanel/cpnat").splitlines():
+        parts = line.split()
+        if len(parts) >= 2:
+            nat[parts[0]] = parts[1]
+    found = []
+    seen = set()
+    def add(val, source):
+        ip = public_ipv4(nat.get(val.strip(), val))
+        if ip and ip not in seen:
+            seen.add(ip)
+            found.append((ip, source))
+    if main:
+        add(main, "main")
+    local = local_ipv4s()
+    for line in read_text("/etc/mailips").splitlines():
+        if ":" in line:
+            val = line.rsplit(":", 1)[1].strip()
+            if local and val not in local:
+                continue
+            add(val, "mailips")
+    return found
+
+def local_ipv4s():
+    try:
+        ip_bin = shutil.which("ip") or ("/sbin/ip" if os.path.isfile("/sbin/ip") else "/usr/sbin/ip")
+        out = run_cmd([ip_bin, "-o", "-4", "addr", "show"], timeout=5)
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        return set()
+    return set(re.findall(r"\binet\s+([0-9.]+)/", out))
+
+def rbl_resolvers():
+    servers = []
+    for line in read_text(RBL_RESOLVERS_FILE).splitlines():
+        parts = line.split()
+        if parts and not parts[0].startswith("#"):
+            servers.append(parts[0])
+    if not servers:
+        for line in read_text("/etc/resolv.conf").splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[0] == "nameserver":
+                servers.append(parts[1])
+    good = []
+    for s in servers:
+        try:
+            ipaddress.ip_address(s)
+            good.append(s)
+        except ValueError:
+            continue
+    return good[:3] or ["127.0.0.1"]
+
+def dns_skip_name(data, off):
+    while True:
+        n = data[off]
+        if n == 0:
+            return off + 1
+        if n & 0xC0 == 0xC0:
+            return off + 2
+        off += n + 1
+
+def dns_read_name(data, off):
+    labels = []
+    end = None
+    for _ in range(64):
+        n = data[off]
+        if n == 0:
+            off += 1
+            break
+        if n & 0xC0 == 0xC0:
+            if end is None:
+                end = off + 2
+            off = ((n & 0x3F) << 8) | data[off + 1]
+            continue
+        labels.append(data[off + 1:off + 1 + n].decode("ascii", "replace"))
+        off += n + 1
+    return ".".join(labels), (end if end is not None else off)
+
+def dns_query_a(name, servers, timeout=RBL_TIMEOUT, qtype=1, rd=True):
+    qid = int.from_bytes(os.urandom(2), "big")
+    q = struct.pack(">HHHHHH", qid, 0x0100 if rd else 0, 1, 0, 0, 0)
+    for label in name.rstrip(".").split("."):
+        b = label.encode("ascii")
+        q += bytes([len(b)]) + b
+    q += b"\x00" + struct.pack(">HH", qtype, 1)
+    last = "no resolver"
+    for srv in servers:
+        fam = socket.AF_INET6 if ":" in srv else socket.AF_INET
+        sock = socket.socket(fam, socket.SOCK_DGRAM)
+        try:
+            sock.sendto(q, (srv, 53))
+            deadline = time.time() + timeout
+            data = None
+            while data is None:
+                left = deadline - time.time()
+                if left <= 0:
+                    raise socket.timeout("timeout")
+                sock.settimeout(left)
+                pkt, addr = sock.recvfrom(4096)
+                if len(pkt) >= 12 and struct.unpack(">H", pkt[:2])[0] == qid:
+                    data = pkt
+        except (OSError, ValueError) as exc:
+            last = f"{srv}: {exc}"
+            continue
+        finally:
+            sock.close()
+        try:
+            _, flags, qd, an, _, _ = struct.unpack(">HHHHHH", data[:12])
+            rcode = flags & 0x0F
+            if rcode == 3:
+                return ("nx", [])
+            if rcode != 0:
+                last = f"{srv}: rcode {rcode}"
+                continue
+            off = 12
+            for _ in range(qd):
+                off = dns_skip_name(data, off) + 4
+            answers = []
+            for _ in range(an):
+                off = dns_skip_name(data, off)
+                rtype, _, _, rdlen = struct.unpack(">HHIH", data[off:off + 10])
+                off += 10
+                if qtype == 1 and rtype == 1 and rdlen == 4:
+                    answers.append(socket.inet_ntoa(data[off:off + 4]))
+                elif qtype == 2 and rtype == 2:
+                    answers.append(dns_read_name(data, off)[0])
+                off += rdlen
+            return ("ok", answers)
+        except (IndexError, struct.error) as exc:
+            last = f"{srv}: bad reply {exc}"
+            continue
+    return ("fail", [last])
+
+def rbl_classify(result, codes):
+    status, answers = result
+    if status == "nx":
+        return 0
+    if status != "ok":
+        return None
+    listed = 0
+    for a in answers:
+        parts = a.split(".")
+        if parts[:3] != ["127", "0", "0"]:
+            return None
+        last = int(parts[3])
+        if codes is None:
+            if last < 2:
+                return None
+            listed = 1
+        elif last in codes:
+            listed = 1
+    return listed
+
+def rbl_lists():
+    lists = list(RBL_LISTS)
+    key = read_text(RBL_SPAMHAUS_KEY_FILE).strip().lower()
+    if re.match(r"^[a-z0-9]{8,64}$", key):
+        lists[0] = (lists[0][0], key + ".zen.dq.spamhaus.net", lists[0][2])
+    return lists
+
+def rbl_direct_servers(zone, resolvers):
+    # Spamhaus refuses public resolvers, so ask its own nameservers directly
+    status, names = dns_query_a(zone, resolvers, qtype=2)
+    if status != "ok" or not names:
+        return []
+    found = []
+    for ns in sorted(names):
+        st, addrs = dns_query_a(ns, resolvers)
+        if st == "ok":
+            found.extend(a for a in addrs if a not in found)
+        if len(found) >= 3:
+            break
+    return found[:3]
+
+def rbl_check(ips, lists):
+    servers = rbl_resolvers()
+    per_list = {}
+    for name, zone, _ in lists:
+        per_list[name] = (servers, True)
+        if zone == "zen.spamhaus.org":
+            direct = rbl_direct_servers(zone, servers)
+            if direct:
+                per_list[name] = (direct, False)
+    jobs = []
+    for name, zone, _ in lists:
+        jobs.append((name, "test_listed", "2.0.0.127." + zone))
+        jobs.append((name, "test_clean", "1.0.0.127." + zone))
+        for ip, _ in ips:
+            jobs.append((name, ip, ".".join(reversed(ip.split("."))) + "." + zone))
+    def ask(name, qname):
+        srv, rd = per_list[name]
+        return dns_query_a(qname, srv, rd=rd)
+    with ThreadPoolExecutor(max_workers=RBL_WORKERS) as pool:
+        futs = [(name, what, pool.submit(ask, name, qname)) for name, what, qname in jobs]
+        raw = {(name, what): fut.result() for name, what, fut in futs}
+        for _ in range(2):
+            again = [(name, what, qname) for name, what, qname in jobs if raw[(name, what)][0] == "fail"]
+            if not again:
+                break
+            time.sleep(3)
+            futs = [(name, what, pool.submit(ask, name, qname)) for name, what, qname in again]
+            for name, what, fut in futs:
+                raw[(name, what)] = fut.result()
+    ok = {}
+    listed = {}
+    notes = {}
+    for name, zone, codes in lists:
+        t1 = rbl_classify(raw[(name, "test_listed")], codes)
+        t0 = rbl_classify(raw[(name, "test_clean")], codes)
+        healthy = t1 == 1 and t0 == 0
+        all_ok = healthy
+        listed[name] = {}
+        for ip, _ in ips:
+            v = rbl_classify(raw[(name, ip)], codes)
+            if v is None:
+                all_ok = False
+            elif healthy:
+                listed[name][ip] = v
+        ok[name] = 1 if all_ok else 0
+        if not all_ok:
+            notes[name] = {"test_listed": raw[(name, "test_listed")], "test_clean": raw[(name, "test_clean")]}
+    direct = {name: srv for name, (srv, rd) in per_list.items() if not rd}
+    return {"ts": time.time(), "ok": ok, "listed": listed, "notes": notes, "resolvers": servers, "direct": direct}
+
+def collect_rbl(lines, force=False):
+    if not any(os.path.exists(p) for p in ("/var/cpanel/mainip", "/etc/wwwacct.conf", "/etc/mailips")):
+        return None
+    ips = rbl_sending_ips()
+    if not ips:
+        raise RuntimeError("no public sending IPv4 found in /var/cpanel/mainip, /etc/wwwacct.conf or /etc/mailips")
+    lists = rbl_lists()
+    sig = "|".join(ip for ip, _ in ips) + "/" + "|".join(z for _, z, _ in lists)
+    cache = load_state(RBL_CACHE)
+    fresh = cache.get("sig") == sig and time.time() - float(cache.get("ts", 0)) < RBL_INTERVAL
+    if force or not fresh:
+        cache = rbl_check(ips, lists)
+        cache["sig"] = sig
+        os.makedirs(STATE_DIR, exist_ok=True)
+        save_state(RBL_CACHE, cache)
+    add_header(lines, "cpanel_rbl_ip_info", "gauge", "Outbound mail IPs checked against DNS blacklists")
+    for ip, source in ips:
+        add_metric(lines, "cpanel_rbl_ip_info", 1, {"ip": ip, "source": source})
+    add_header(lines, "cpanel_rbl_check_ok", "gauge", "1 if every lookup on this blacklist worked on the last check, 0 if any failed")
+    for name, _, _ in lists:
+        add_metric(lines, "cpanel_rbl_check_ok", int(cache["ok"].get(name, 0)), {"list": name})
+    add_header(lines, "cpanel_rbl_listed", "gauge", "1 if the IP is listed on the blacklist, absent if the lookup failed")
+    for name, _, _ in lists:
+        for ip, _ in ips:
+            v = cache["listed"].get(name, {}).get(ip)
+            if v is not None:
+                add_metric(lines, "cpanel_rbl_listed", int(v), {"ip": ip, "list": name})
+    add_header(lines, "cpanel_rbl_last_check_timestamp_seconds", "gauge", "Unix time of the last real blacklist lookup")
+    add_metric(lines, "cpanel_rbl_last_check_timestamp_seconds", int(cache["ts"]))
+    return cache
+
+def run_rbl_now():
+    lines = []
+    cache = collect_rbl(lines, force=True)
+    if cache is None:
+        print("not a cPanel server, nothing to check")
+        return 0
+    print("resolvers: " + " ".join(cache.get("resolvers", [])))
+    for name, srv in sorted(cache.get("direct", {}).items()):
+        print(f"{name} asked directly at: " + " ".join(srv))
+    for name, note in sorted(cache.get("notes", {}).items()):
+        print(f"check failed on {name}: test 127.0.0.2 gave {note['test_listed']}, test 127.0.0.1 gave {note['test_clean']}")
+    print("\n".join(l for l in lines if not l.startswith("# ")))
+    return 0
+
+def run_mode(mode):
+    os.makedirs(OUT_DIR, exist_ok=True)
+    os.makedirs(STATE_DIR, exist_ok=True)
+    lock_path = os.path.join(STATE_DIR, f"{mode}.lock")
+    with open(lock_path, "w") as lf:
+        try:
+            fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 0
+        lines = []
+        errors = {}
+        state_path = os.path.join(STATE_DIR, f"{mode}_state.json")
+        state = load_state(state_path) if mode == "fast" else {}
+        if mode == "fast":
+            tasks = (
+                ("exim_queue", lambda: collect_exim_queue(lines)),
+                ("exim_log", lambda: collect_exim_log(lines, state)),
+                ("litespeed", lambda: collect_litespeed(lines)),
+                ("php_workers", lambda: collect_php_workers(lines)),
+                ("csf_lfd", lambda: collect_csf_lfd(lines, state)),
+            )
+            out_file = os.path.join(OUT_DIR, "cpanel_fast.prom")
+        elif mode == "slow":
+            tasks = (
+                ("lve", lambda: collect_lve(lines)),
+                ("imunify360", lambda: collect_imunify360(lines)),
+                ("quotas", lambda: collect_quotas(lines)),
+                ("rbl", lambda: collect_rbl(lines)),
+            )
+            out_file = os.path.join(OUT_DIR, "cpanel_slow.prom")
+        else:
+            print(f"usage: {sys.argv[0]} fast|slow|rbl", file=sys.stderr)
+            return 2
+        for mod, fn in tasks:
+            try:
+                fn()
+                errors[mod] = 0
+            except Exception as exc:
+                errors[mod] = 1
+                print(f"[{mode}:{mod}] {exc}", file=sys.stderr)
+        add_header(lines, "cpanel_collector_error", "gauge", "1 if collector module failed on last run")
+        for mod, code in sorted(errors.items()):
+            add_metric(lines, "cpanel_collector_error", code, {"module": mod})
+        add_header(lines, "cpanel_collector_last_run_timestamp_seconds", "gauge", "Unix timestamp of last collector run")
+        add_metric(lines, "cpanel_collector_last_run_timestamp_seconds", int(time.time()), {"mode": mode})
+        if mode == "fast":
+            save_state(state_path, state)
+        write_prom(out_file, lines)
+    return 0
+
+if __name__ == "__main__":
+    mode = sys.argv[1] if len(sys.argv) > 1 else ""
+    if mode == "rbl":
+        sys.exit(run_rbl_now())
+    sys.exit(run_mode(mode))
+PYEOF
+
+chmod 700 /usr/local/sbin/cpanel_prom_metrics.py
+/usr/bin/python3 -m py_compile /usr/local/sbin/cpanel_prom_metrics.py && echo "script compiles OK"
+
+cat <<'EOF' > /etc/cron.d/cpanel_prom_metrics
+* * * * * root /usr/bin/python3 /usr/local/sbin/cpanel_prom_metrics.py fast >/dev/null 2>&1
+*/5 * * * * root /usr/bin/python3 /usr/local/sbin/cpanel_prom_metrics.py slow >/dev/null 2>&1
+EOF
+chmod 644 /etc/cron.d/cpanel_prom_metrics
+
+/usr/bin/python3 /usr/local/sbin/cpanel_prom_metrics.py fast
+/usr/bin/python3 /usr/local/sbin/cpanel_prom_metrics.py slow
+
+echo "===== $(hostname) ====="
+systemctl is-active node_exporter
+curl -s http://127.0.0.1:9100/metrics | grep -E "^(node_textfile_scrape_error|cpanel_collector_error|cpanel_imunify360_|cpanel_lfd_blocks_total|cpanel_php_workers_total|cpanel_rbl_)"
+curl -s http://127.0.0.1:9100/metrics | grep -c "^node_systemd_unit_state"
+grep -E "^TCP_IN" /etc/csf/csf.conf | grep -o "9100" && echo "WARNING: 9100 is open to everyone in CSF TCP_IN"
