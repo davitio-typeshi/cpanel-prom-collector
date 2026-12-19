@@ -37,6 +37,17 @@ OUT_DIR = "/var/lib/node_exporter/textfile_collector"
 STATE_DIR = "/var/lib/node_exporter/state"
 
 SMTP_STATE_KEEP = 2000
+SMTP_IP_WINDOW = 86400
+SMTP_IP_CAP = 2000
+DEFER_ID_KEEP = 7 * 86400
+DEFER_ID_CAP = 20000
+HOST_IP_RE = re.compile(r" H=(?:\S+ )?(?:\(.*?\) )?\[([0-9A-Fa-f:.]+)\]")
+
+SYSMAIL_CACHE = os.path.join(STATE_DIR, "sysmail_cache.json")
+SYSMAIL_INTERVAL = 3600
+SYSMAIL_BUDGET = 120
+SYSMAIL_CAP = 2000000
+CPANEL_USERS_DIR = "/var/cpanel/users"
 
 IMUNIFY_RESOLVED = {
     "cleanup_done",
@@ -211,7 +222,10 @@ def collect_exim_log(lines, state):
     counters = exim_state.setdefault("counters", {})
     user_sent = exim_state.setdefault("user_sent", {})
     smtp_sent = exim_state.setdefault("smtp_sent", {})
-    for k in ("accepted", "delivered", "deferred", "failed", "bounces_in", "rejected", "auth_failed_535"):
+    smtp_ips = exim_state.setdefault("smtp_ips", {})
+    deferred_ids = exim_state.setdefault("deferred_ids", {})
+    now = int(time.time())
+    for k in ("accepted", "delivered", "deferred", "deferred_msgs", "failed", "bounces_in", "rejected", "auth_failed_535"):
         counters.setdefault(k, 0)
     new_lines = read_new_lines("/var/log/exim_mainlog", exim_state)
     if new_lines:
@@ -234,6 +248,11 @@ def collect_exim_log(lines, state):
                             acct = tok.split(":", 1)[1].lower()
                             if acct:
                                 smtp_sent[acct] = smtp_sent.get(acct, 0) + 1
+                                m = HOST_IP_RE.search(line)
+                                if m:
+                                    seen = smtp_ips.setdefault(acct, {})
+                                    if m.group(1) in seen or len(seen) < SMTP_IP_CAP:
+                                        seen[m.group(1)] = now
                         elif tok.startswith("U=") and not local_u:
                             local_u = tok[2:]
                     matched_user = ""
@@ -248,6 +267,11 @@ def collect_exim_log(lines, state):
                 counters["delivered"] += 1
             elif " == " in line:
                 counters["deferred"] += 1
+                head = line.split(" == ", 1)[0].split()
+                mid = head[-1] if len(head) >= 3 else ""
+                if mid and mid not in deferred_ids:
+                    counters["deferred_msgs"] += 1
+                    deferred_ids[mid] = now
             elif " ** " in line:
                 counters["failed"] += 1
             if "rejected " in line:
@@ -259,6 +283,24 @@ def collect_exim_log(lines, state):
         keep = sorted(smtp_sent.items(), key=lambda x: x[1], reverse=True)[:SMTP_STATE_KEEP]
         smtp_sent.clear()
         smtp_sent.update(keep)
+    cut = now - SMTP_IP_WINDOW
+    for acct in list(smtp_ips):
+        kept = {ip: ts for ip, ts in smtp_ips[acct].items() if ts >= cut}
+        if kept:
+            smtp_ips[acct] = kept
+        else:
+            del smtp_ips[acct]
+    if len(smtp_ips) > SMTP_STATE_KEEP:
+        keep = sorted(smtp_ips.items(), key=lambda x: len(x[1]), reverse=True)[:SMTP_STATE_KEEP]
+        smtp_ips.clear()
+        smtp_ips.update(keep)
+    dcut = now - DEFER_ID_KEEP
+    for mid in [k for k, ts in deferred_ids.items() if ts < dcut]:
+        del deferred_ids[mid]
+    if len(deferred_ids) > DEFER_ID_CAP:
+        keep = sorted(deferred_ids.items(), key=lambda x: x[1], reverse=True)[:DEFER_ID_CAP]
+        deferred_ids.clear()
+        deferred_ids.update(keep)
     add_header(lines, "cpanel_exim_events_total", "counter", "Exim mainlog event counts")
     for k, v in sorted(counters.items()):
         add_metric(lines, "cpanel_exim_events_total", v, {"event": k})
@@ -268,6 +310,10 @@ def collect_exim_log(lines, state):
     add_header(lines, "cpanel_exim_smtp_auth_sent_total", "counter", "Top 40 SMTP-authenticated sender accounts")
     for acct, v in sorted(smtp_sent.items(), key=lambda x: x[1], reverse=True)[:40]:
         add_metric(lines, "cpanel_exim_smtp_auth_sent_total", v, {"account": acct})
+    add_header(lines, "cpanel_exim_smtp_auth_ips_24h", "gauge",
+               "Distinct client IPs that sent mail through each SMTP login in the last 24h, top 40")
+    for acct, ips in sorted(smtp_ips.items(), key=lambda x: len(x[1]), reverse=True)[:40]:
+        add_metric(lines, "cpanel_exim_smtp_auth_ips_24h", len(ips), {"account": acct})
 
 def collect_litespeed(lines):
     if not os.path.isdir("/tmp/lshttpd"):
@@ -655,6 +701,52 @@ def collect_quotas(lines):
     for user, v in ino_lim_rows:
         add_metric(lines, "cpanel_account_inodes_limit", v, {"user": user})
 
+def count_entries(path, cap):
+    n = 0
+    with os.scandir(path) as it:
+        for _ in it:
+            n += 1
+            if n >= cap:
+                break
+    return n
+
+def collect_system_mail(lines):
+    if not os.path.isdir(CPANEL_USERS_DIR):
+        return
+    cache = load_state(SYSMAIL_CACHE)
+    if time.time() - float(cache.get("ts", 0)) >= SYSMAIL_INTERVAL:
+        counts = {}
+        partial = 0
+        start = time.time()
+        for user in sorted(os.listdir(CPANEL_USERS_DIR)):
+            if user == "system" or not re.match(r"^[a-z0-9][a-z0-9_-]*$", user):
+                continue
+            if time.time() - start > SYSMAIL_BUDGET:
+                partial = 1
+                break
+            try:
+                home = pwd.getpwnam(user).pw_dir
+            except KeyError:
+                continue
+            mail_dir = os.path.join(home, "mail")
+            new_dir = os.path.join(mail_dir, "new")
+            try:
+                if os.path.islink(mail_dir) or os.path.islink(new_dir) or not os.path.isdir(new_dir):
+                    continue
+                n = count_entries(new_dir, SYSMAIL_CAP)
+            except OSError:
+                continue
+            if n:
+                counts[user] = n
+        cache = {"ts": time.time(), "counts": counts, "partial": partial}
+        save_state(SYSMAIL_CACHE, cache)
+    add_header(lines, "cpanel_account_system_mail_unread", "gauge",
+               "Unread messages in the account's own system mailbox (cron output and the like), top 30, checked hourly")
+    for user, n in sorted(cache.get("counts", {}).items(), key=lambda x: x[1], reverse=True)[:30]:
+        add_metric(lines, "cpanel_account_system_mail_unread", n, {"user": user})
+    add_header(lines, "cpanel_system_mail_scan_partial", "gauge", "1 if the last hourly system mailbox scan ran out of time")
+    add_metric(lines, "cpanel_system_mail_scan_partial", int(cache.get("partial", 0)))
+
 def public_ipv4(val):
     try:
         ip = ipaddress.ip_address(str(val).strip())
@@ -971,6 +1063,7 @@ def run_mode(mode):
                 ("lve", lambda: collect_lve(lines)),
                 ("imunify360", lambda: collect_imunify360(lines)),
                 ("quotas", lambda: collect_quotas(lines)),
+                ("system_mail", lambda: collect_system_mail(lines)),
                 ("rbl", lambda: collect_rbl(lines)),
             )
             out_file = os.path.join(OUT_DIR, "cpanel_slow.prom")
