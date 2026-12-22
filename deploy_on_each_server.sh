@@ -27,6 +27,7 @@ import pwd
 import re
 import shutil
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -48,6 +49,7 @@ SYSMAIL_INTERVAL = 3600
 SYSMAIL_BUDGET = 120
 SYSMAIL_CAP = 2000000
 CPANEL_USERS_DIR = "/var/cpanel/users"
+MAILBOX_FILE_CAP = 16 * 1024 * 1024
 
 IMUNIFY_RESOLVED = {
     "cleanup_done",
@@ -747,6 +749,48 @@ def collect_system_mail(lines):
     add_header(lines, "cpanel_system_mail_scan_partial", "gauge", "1 if the last hourly system mailbox scan ran out of time")
     add_metric(lines, "cpanel_system_mail_scan_partial", int(cache.get("partial", 0)))
 
+def account_domains(user):
+    domains = set()
+    with open(os.path.join(CPANEL_USERS_DIR, user), "r", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            m = re.match(r"^DNS\d*=([A-Za-z0-9._-]+)\s*$", line)
+            if m and not m.group(1).startswith("."):
+                domains.add(m.group(1).lower())
+    return domains
+
+def count_mailboxes(etc_dir, domain):
+    # The account owns these paths, so never follow a link or block on a pipe as root
+    dom_dir = os.path.join(etc_dir, domain)
+    if os.path.islink(dom_dir):
+        return 0
+    try:
+        fd = os.open(os.path.join(dom_dir, "passwd"), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except (FileNotFoundError, NotADirectoryError):
+        return 0
+    with os.fdopen(fd, "rb") as f:
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            return 0
+        return sum(1 for line in f.read(MAILBOX_FILE_CAP).splitlines() if b":" in line)
+
+def collect_mailboxes(lines):
+    if not os.path.isdir(CPANEL_USERS_DIR):
+        return
+    rows = []
+    for user in sorted(os.listdir(CPANEL_USERS_DIR)):
+        if user == "system" or not re.match(r"^[a-z0-9][a-z0-9_-]*$", user):
+            continue
+        try:
+            etc_dir = os.path.join(pwd.getpwnam(user).pw_dir, "etc")
+            if os.path.islink(etc_dir):
+                continue
+            rows.append((user, sum(count_mailboxes(etc_dir, d) for d in account_domains(user))))
+        except (KeyError, OSError):
+            continue
+    add_header(lines, "cpanel_account_mailboxes", "gauge", "Email accounts (mailboxes) created in the cPanel account, all its domains")
+    for user, n in rows:
+        add_metric(lines, "cpanel_account_mailboxes", n, {"user": user})
+
 def public_ipv4(val):
     try:
         ip = ipaddress.ip_address(str(val).strip())
@@ -1064,6 +1108,7 @@ def run_mode(mode):
                 ("imunify360", lambda: collect_imunify360(lines)),
                 ("quotas", lambda: collect_quotas(lines)),
                 ("system_mail", lambda: collect_system_mail(lines)),
+                ("mailboxes", lambda: collect_mailboxes(lines)),
                 ("rbl", lambda: collect_rbl(lines)),
             )
             out_file = os.path.join(OUT_DIR, "cpanel_slow.prom")
