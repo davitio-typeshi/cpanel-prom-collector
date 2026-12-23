@@ -1,6 +1,6 @@
 mkdir -p /etc/systemd/system/node_exporter.service.d /var/lib/node_exporter/textfile_collector /var/lib/node_exporter/state
-cp -a /etc/systemd/system/node_exporter.service.d/restart.conf /root/restart.conf.prev 2>/dev/null
-cp -a /usr/local/sbin/cpanel_prom_metrics.py /root/cpanel_prom_metrics.py.prev 2>/dev/null
+chmod 700 /var/lib/node_exporter/state
+cp -a /etc/systemd/system/node_exporter.service.d/restart.conf /var/lib/node_exporter/state/restart.conf.prev 2>/dev/null
 
 cat <<'EOF' > /etc/systemd/system/node_exporter.service.d/restart.conf
 [Unit]
@@ -16,7 +16,8 @@ EOF
 systemctl daemon-reload
 systemctl restart node_exporter
 sleep 3
-if ! systemctl is-active --quiet node_exporter; then echo "node_exporter FAILED with new flags, rolling back"; cp -a /root/restart.conf.prev /etc/systemd/system/node_exporter.service.d/restart.conf; systemctl daemon-reload; systemctl restart node_exporter; fi
+if ! systemctl is-active --quiet node_exporter; then echo "node_exporter FAILED with new flags, rolling back"; cp -a /var/lib/node_exporter/state/restart.conf.prev /etc/systemd/system/node_exporter.service.d/restart.conf; systemctl daemon-reload; systemctl restart node_exporter; fi
+rm -f /var/lib/node_exporter/state/restart.conf.prev
 
 cat <<'PYEOF' > /usr/local/sbin/cpanel_prom_metrics.py
 import fcntl
@@ -235,7 +236,9 @@ def collect_exim_log(lines, state):
         for line in new_lines:
             if " <= " in line:
                 counters["accepted"] += 1
-                parts = line.split()
+                # The subject is written by the sender, so never read fields from it
+                meta = line.split(' T="', 1)[0]
+                parts = meta.split()
                 try:
                     idx = parts.index("<=")
                     sender = parts[idx + 1] if idx + 1 < len(parts) else ""
@@ -243,14 +246,15 @@ def collect_exim_log(lines, state):
                     sender = ""
                 if sender == "<>":
                     counters["bounces_in"] += 1
-                else:
+                elif "P=spam-scanner" not in parts:
+                    # The spam scanner puts each message back in, which would count it twice
                     local_u = ""
                     for tok in parts:
                         if tok.startswith(("A=dovecot_login:", "A=dovecot_plain:", "A=courier_login:", "A=courier_plain:")):
                             acct = tok.split(":", 1)[1].lower()
                             if acct:
                                 smtp_sent[acct] = smtp_sent.get(acct, 0) + 1
-                                m = HOST_IP_RE.search(line)
+                                m = HOST_IP_RE.search(meta)
                                 if m:
                                     seen = smtp_ips.setdefault(acct, {})
                                     if m.group(1) in seen or len(seen) < SMTP_IP_CAP:
@@ -1083,6 +1087,7 @@ def run_rbl_now():
 def run_mode(mode):
     os.makedirs(OUT_DIR, exist_ok=True)
     os.makedirs(STATE_DIR, exist_ok=True)
+    os.chmod(STATE_DIR, 0o700)
     lock_path = os.path.join(STATE_DIR, f"{mode}.lock")
     with open(lock_path, "w") as lf:
         try:
