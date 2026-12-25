@@ -1098,6 +1098,9 @@ BACKUP_INTERVAL = 900
 BACKUP_JOB_CAP = 50
 PACKAGE_INTERVAL = 6 * 3600
 NEW_WINDOW = 86400
+BUSY_LOAD_PER_CORE = 1.5
+BUSY_MAX_WAIT = 4
+SPREAD_SECONDS = 50
 CPU_SHARE = 0.7
 CPU_SECONDS = 900
 SYSTEM_PREFIXES = ("/usr/", "/opt/", "/bin/", "/sbin/", "/lib/", "/lib64/")
@@ -1108,11 +1111,31 @@ PACKAGE_RE = re.compile(
     r"|pure-ftpd|proftpd|openssl|openssh-server|sudo|polkit|glibc|imunify360-firewall|imunify-antivirus|kernelcare"
     r"|jetbackup5\S*|lvemanager|lve-utils|cagefs|wp-toolkit-cpanel)$")
 
+def server_busy():
+    return os.getloadavg()[0] > (os.cpu_count() or 1) * BUSY_LOAD_PER_CORE
+
+def is_due(entry, interval):
+    # Heavy checks wait while the server is overloaded, but never longer than BUSY_MAX_WAIT times their interval
+    if not entry:
+        return True
+    age = time.time() - entry.get("ts", 0)
+    if 0 <= age < interval:
+        return False
+    return not (interval <= age < interval * BUSY_MAX_WAIT and server_busy())
+
+def start_delay(host):
+    # The same few seconds every time for one server, different between servers
+    return int(hashlib.sha256(host.encode("utf-8")).hexdigest(), 16) % SPREAD_SECONDS
+
+def add_run_info(lines, mode, started):
+    add_header(lines, "cpanel_collector_last_run_timestamp_seconds", "gauge", "Unix timestamp of last collector run")
+    add_metric(lines, "cpanel_collector_last_run_timestamp_seconds", int(time.time()), {"mode": mode})
+    add_header(lines, "cpanel_collector_duration_seconds", "gauge", "How long the last collector run took")
+    add_metric(lines, "cpanel_collector_duration_seconds", round(time.monotonic() - started, 2), {"mode": mode})
+
 def load_json_cache(key, interval):
     entry = load_state(HEALTH_CACHE).get(key) or {}
-    if entry and 0 <= time.time() - entry.get("ts", 0) < interval:
-        return entry.get("data")
-    return None
+    return None if is_due(entry, interval) else entry.get("data")
 
 def save_json_cache(key, data):
     cache = load_state(HEALTH_CACHE)
@@ -1462,7 +1485,7 @@ def run_any(cmd, timeout, good=(0,)):
 
 def audit_versions(lines, state, conf, report):
     entry = state.get("versions") or {}
-    if time.time() - entry.get("ts", 0) >= PACKAGE_INTERVAL:
+    if is_due(entry, PACKAGE_INTERVAL):
         found = []
         for row in run_cmd(["rpm", "-qa", "--qf", "%{NAME}\\t%{VERSION}-%{RELEASE}\\n"], timeout=60).splitlines():
             name, _, version = row.partition("\t")
@@ -1481,7 +1504,7 @@ def audit_versions(lines, state, conf, report):
 
 def audit_updates(lines, state, conf, report):
     entry = state.get("updates") or {}
-    if time.time() - entry.get("ts", 0) >= PACKAGE_INTERVAL:
+    if is_due(entry, PACKAGE_INTERVAL):
         state["updates"] = {"ts": time.time()}
         base = ["dnf", "-q", "-C"]
         listed = run_any(base + ["check-update"], 180, (0, 100)).split("Obsoleting Packages")[0]
@@ -1511,6 +1534,7 @@ def write_private(path, lines):
     os.replace(tmp, path)
 
 def run_audit():
+    started = time.monotonic()
     os.makedirs(OUT_DIR, exist_ok=True)
     os.makedirs(STATE_DIR, exist_ok=True)
     os.chmod(STATE_DIR, 0o700)
@@ -1549,12 +1573,12 @@ def run_audit():
             add_header(out, "cpanel_collector_error", "gauge", "1 if collector module failed on last run")
             for mod, code in sorted(errors.items()):
                 add_metric(out, "cpanel_collector_error", code, {"module": mod})
-        add_header(out, "cpanel_collector_last_run_timestamp_seconds", "gauge", "Unix timestamp of last collector run")
-        add_metric(out, "cpanel_collector_last_run_timestamp_seconds", int(time.time()), {"mode": "audit"})
+        add_run_info(out, "audit", started)
         write_private(os.path.join(OUT_DIR, "cpanel_audit.prom"), out)
     return 0
 
 def run_mode(mode):
+    started = time.monotonic()
     os.makedirs(OUT_DIR, exist_ok=True)
     os.makedirs(STATE_DIR, exist_ok=True)
     os.chmod(STATE_DIR, 0o700)
@@ -1607,8 +1631,7 @@ def run_mode(mode):
         add_header(lines, "cpanel_collector_error", "gauge", "1 if collector module failed on last run")
         for mod, code in sorted(errors.items()):
             add_metric(lines, "cpanel_collector_error", code, {"module": mod})
-        add_header(lines, "cpanel_collector_last_run_timestamp_seconds", "gauge", "Unix timestamp of last collector run")
-        add_metric(lines, "cpanel_collector_last_run_timestamp_seconds", int(time.time()), {"mode": mode})
+        add_run_info(lines, mode, started)
         if mode == "fast":
             save_state(state_path, state)
         write_prom(out_file, lines)
@@ -1616,6 +1639,8 @@ def run_mode(mode):
 
 if __name__ == "__main__":
     mode = sys.argv[1] if len(sys.argv) > 1 else ""
+    if "cron" in sys.argv[2:]:
+        time.sleep(start_delay(socket.gethostname()))
     if mode == "rbl":
         sys.exit(run_rbl_now())
     if mode == "audit":
@@ -1628,9 +1653,9 @@ chmod 700 /usr/local/sbin/cpanel_prom_metrics.py
 
 cat <<'EOF' > /etc/cron.d/cpanel_prom_metrics
 * * * * * root /usr/bin/python3 /usr/local/sbin/cpanel_prom_metrics.py fast >/dev/null 2>&1
-*/5 * * * * root /usr/bin/python3 /usr/local/sbin/cpanel_prom_metrics.py slow >/dev/null 2>&1
-2-59/5 * * * * root nice -n 10 ionice -c 3 /usr/bin/python3 /usr/local/sbin/cpanel_prom_metrics.py health >/dev/null 2>&1
-3-59/5 * * * * root nice -n 10 ionice -c 3 /usr/bin/python3 /usr/local/sbin/cpanel_prom_metrics.py audit >/dev/null 2>&1
+*/5 * * * * root /usr/bin/python3 /usr/local/sbin/cpanel_prom_metrics.py slow cron >/dev/null 2>&1
+2-59/5 * * * * root nice -n 10 ionice -c 3 /usr/bin/python3 /usr/local/sbin/cpanel_prom_metrics.py health cron >/dev/null 2>&1
+3-59/5 * * * * root nice -n 10 ionice -c 3 /usr/bin/python3 /usr/local/sbin/cpanel_prom_metrics.py audit cron >/dev/null 2>&1
 EOF
 chmod 644 /etc/cron.d/cpanel_prom_metrics
 
@@ -1641,6 +1666,6 @@ chmod 644 /etc/cron.d/cpanel_prom_metrics
 
 echo "===== $(hostname) ====="
 systemctl is-active node_exporter
-curl -s http://127.0.0.1:9100/metrics | grep -E "^(node_textfile_scrape_error|cpanel_collector_error|cpanel_imunify360_|cpanel_lfd_blocks_total|cpanel_php_workers_total|cpanel_rbl_|cpanel_mysql_|cpanel_backup_|cpanel_tls_certificates|cpanel_audit_published)"
+curl -s http://127.0.0.1:9100/metrics | grep -E "^(node_textfile_scrape_error|cpanel_collector_error|cpanel_imunify360_|cpanel_lfd_blocks_total|cpanel_php_workers_total|cpanel_rbl_|cpanel_mysql_|cpanel_backup_|cpanel_tls_certificates|cpanel_audit_published|cpanel_collector_duration_seconds)"
 curl -s http://127.0.0.1:9100/metrics | grep -c "^node_systemd_unit_state"
 grep -E "^TCP_IN" /etc/csf/csf.conf | grep -o "9100" && echo "WARNING: 9100 is open to everyone in CSF TCP_IN"
