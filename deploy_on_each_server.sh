@@ -20,7 +20,10 @@ if ! systemctl is-active --quiet node_exporter; then echo "node_exporter FAILED 
 rm -f /var/lib/node_exporter/state/restart.conf.prev
 
 cat <<'PYEOF' > /usr/local/sbin/cpanel_prom_metrics.py
+import calendar
 import fcntl
+import hashlib
+import http.client
 import ipaddress
 import json
 import os
@@ -1084,6 +1087,473 @@ def run_rbl_now():
     print("\n".join(l for l in lines if not l.startswith("# ")))
     return 0
 
+HEALTH_CACHE = os.path.join(STATE_DIR, "health_cache.json")
+AUDIT_REPORT = os.path.join(STATE_DIR, "audit_report.txt")
+AUDIT_CONF = "/etc/cpanel_audit.json"
+TLS_DIR = "/var/cpanel/ssl/apache_tls"
+TLS_INTERVAL = 3600
+TLS_WARN_DAYS = 14
+TLS_LIST_CAP = 30
+BACKUP_INTERVAL = 900
+BACKUP_JOB_CAP = 50
+PACKAGE_INTERVAL = 6 * 3600
+NEW_WINDOW = 86400
+CPU_SHARE = 0.7
+CPU_SECONDS = 900
+SYSTEM_PREFIXES = ("/usr/", "/opt/", "/bin/", "/sbin/", "/lib/", "/lib64/")
+PACKAGE_RE = re.compile(
+    r"^(?:ea-apache24|ea-nginx|ea-modsec\S*|ea-php\d+|ea-php\d+-php-(?:ioncube\d*|imagick|redis|memcached|opcache)"
+    r"|alt-php\d+|alt-php\d+-pecl-ext|mysql-community-server|MariaDB-server|mariadb-server|cl-MySQL\d+-server"
+    r"|cl-MariaDB\d+-server|redis|valkey|memcached|(?:cpanel-)?exim|(?:cpanel-)?dovecot|pdns|(?:cpanel-)?pdns|bind"
+    r"|pure-ftpd|proftpd|openssl|openssh-server|sudo|polkit|glibc|imunify360-firewall|imunify-antivirus|kernelcare"
+    r"|jetbackup5\S*|lvemanager|lve-utils|cagefs|wp-toolkit-cpanel)$")
+
+def load_json_cache(key, interval):
+    entry = load_state(HEALTH_CACHE).get(key) or {}
+    if entry and 0 <= time.time() - entry.get("ts", 0) < interval:
+        return entry.get("data")
+    return None
+
+def save_json_cache(key, data):
+    cache = load_state(HEALTH_CACHE)
+    cache[key] = {"ts": time.time(), "data": data}
+    save_state(HEALTH_CACHE, cache)
+
+def collect_mysql(lines):
+    bin_path = shutil.which("mysql") or shutil.which("mariadb")
+    if not bin_path:
+        return
+    wanted = {
+        "threads_connected": ("cpanel_mysql_connections", "gauge", "Open MySQL connections"),
+        "threads_running": ("cpanel_mysql_threads_running", "gauge", "MySQL queries running right now"),
+        "max_connections": ("cpanel_mysql_connections_limit", "gauge", "Most MySQL connections allowed"),
+        "slow_queries": ("cpanel_mysql_slow_queries_total", "counter", "Slow MySQL queries since start"),
+        "aborted_connects": ("cpanel_mysql_aborted_connects_total", "counter", "Failed MySQL connection attempts since start"),
+        "uptime": ("cpanel_mysql_uptime_seconds", "gauge", "Seconds since MySQL started"),
+    }
+    out = run_cmd([bin_path, "-N", "-B", "-e", "SHOW GLOBAL STATUS; SHOW GLOBAL VARIABLES LIKE 'max_connections'"], timeout=15)
+    for row in out.splitlines():
+        parts = row.split("\t")
+        if len(parts) == 2 and parts[0].lower() in wanted and parts[1].isdigit():
+            name, mtype, text = wanted.pop(parts[0].lower())
+            add_header(lines, name, mtype, text)
+            add_metric(lines, name, parts[1])
+
+def parse_when(val):
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, (int, float)):
+        return int(val) if val > 0 else None
+    s = str(val).strip()
+    if s.isdigit():
+        return int(s) or None
+    m = re.match(r"^(\d{4}-\d\d-\d\d)[T ](\d\d:\d\d:\d\d)(?:\.\d+)?\s*(Z|[+-]\d\d:?\d\d)?$", s)
+    if not m:
+        return None
+    parsed = calendar.timegm(time.strptime(m.group(1) + " " + m.group(2), "%Y-%m-%d %H:%M:%S"))
+    zone = m.group(3)
+    if zone and zone != "Z":
+        digits = zone[1:].replace(":", "")
+        shift = int(digits[:2]) * 3600 + int(digits[2:]) * 60
+        parsed += -shift if zone[0] == "+" else shift
+    return parsed
+
+def find_jobs(node):
+    if isinstance(node, list):
+        if node and all(isinstance(x, dict) and "last_run" in x for x in node):
+            return node
+        node = [x for x in node if isinstance(x, (dict, list))]
+    elif isinstance(node, dict):
+        node = list(node.values())
+    else:
+        return None
+    for child in node:
+        found = find_jobs(child)
+        if found:
+            return found
+    return None
+
+def collect_backups(lines):
+    bin_path = shutil.which("jetbackup5api") or "/usr/bin/jetbackup5api"
+    if not os.path.exists(bin_path):
+        return
+    jobs = load_json_cache("backups", BACKUP_INTERVAL)
+    if jobs is None:
+        data = json.loads(run_cmd([bin_path, "-F", "listBackupJobs", "-O", "json"], timeout=60))
+        jobs = []
+        for job in (find_jobs(data) or [])[:BACKUP_JOB_CAP]:
+            jobs.append({"name": str(job.get("name") or job.get("_id") or "unnamed"),
+                         "last": parse_when(job.get("last_run")),
+                         "off": 1 if job.get("disabled") in (True, 1, "1") else 0})
+        save_json_cache("backups", jobs)
+    add_header(lines, "cpanel_backup_jobs", "gauge", "JetBackup jobs found")
+    add_metric(lines, "cpanel_backup_jobs", len(jobs))
+    add_header(lines, "cpanel_backup_job_last_run_timestamp_seconds", "gauge", "When the JetBackup job last ran, not proof that it succeeded (0 = never or unknown)")
+    seen = {}
+    for job in jobs:
+        seen[job["name"]] = seen.get(job["name"], 0) + 1
+        job["label"] = job["name"] if seen[job["name"]] == 1 else f"{job['name']} ({seen[job['name']]})"
+        add_metric(lines, "cpanel_backup_job_last_run_timestamp_seconds", job["last"] or 0, {"job_name": job["label"]})
+    add_header(lines, "cpanel_backup_job_disabled", "gauge", "1 if the JetBackup job is switched off")
+    for job in jobs:
+        add_metric(lines, "cpanel_backup_job_disabled", job["off"], {"job_name": job["label"]})
+
+def cert_end(path):
+    out = run_cmd(["openssl", "x509", "-noout", "-enddate", "-in", path], timeout=10)
+    return calendar.timegm(time.strptime(out.strip().split("=", 1)[1], "%b %d %H:%M:%S %Y GMT"))
+
+def collect_tls(lines):
+    if not os.path.isdir(TLS_DIR):
+        return
+    certs = load_json_cache("tls", TLS_INTERVAL)
+    if certs is None:
+        old = load_state(HEALTH_CACHE).get("tls_files") or {}
+        domains = load_userdomains()
+        certs = {}
+        for name in sorted(os.listdir(TLS_DIR)):
+            path = os.path.join(TLS_DIR, name, "combined")
+            if name.lower() not in domains or not os.path.isfile(path):
+                continue
+            mtime = int(os.stat(path).st_mtime)
+            known = old.get(name)
+            if known and known[0] == mtime:
+                certs[name] = known
+                continue
+            try:
+                certs[name] = [mtime, cert_end(path)]
+            except (RuntimeError, ValueError, IndexError, subprocess.TimeoutExpired):
+                continue
+        cache = load_state(HEALTH_CACHE)
+        cache["tls_files"] = certs
+        cache["tls"] = {"ts": time.time(), "data": certs}
+        save_state(HEALTH_CACHE, cache)
+    now = time.time()
+    left = sorted((entry[1] - now, name) for name, entry in certs.items())
+    add_header(lines, "cpanel_tls_certificates", "gauge", "SSL certificates by state")
+    add_metric(lines, "cpanel_tls_certificates", sum(1 for d, _ in left if d <= 0), {"state": "expired"})
+    add_metric(lines, "cpanel_tls_certificates", sum(1 for d, _ in left if 0 < d <= TLS_WARN_DAYS * 86400), {"state": "expiring"})
+    add_metric(lines, "cpanel_tls_certificates", sum(1 for d, _ in left if d > TLS_WARN_DAYS * 86400), {"state": "ok"})
+    soon = [(d, n) for d, n in left if 0 < d <= TLS_WARN_DAYS * 86400][:TLS_LIST_CAP]
+    add_header(lines, "cpanel_tls_expiry_timestamp_seconds", "gauge", "When the certificate ends, only those about to expire")
+    for _, name in soon:
+        add_metric(lines, "cpanel_tls_expiry_timestamp_seconds", certs[name][1], {"domain": name})
+
+def metrics_locked():
+    conn = http.client.HTTPConnection("127.0.0.1", 9100, timeout=10)
+    try:
+        conn.request("GET", "/metrics")
+        return conn.getresponse().status == 401
+    except (OSError, http.client.HTTPException):
+        return False
+    finally:
+        conn.close()
+
+def audit_conf():
+    if not os.path.exists(AUDIT_CONF):
+        return {}
+    with open(AUDIT_CONF, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+def cpanel_uids():
+    uids = {}
+    for name in os.listdir(CPANEL_USERS_DIR):
+        try:
+            uids[pwd.getpwnam(name).pw_uid] = name
+        except KeyError:
+            continue
+    return uids
+
+def note_new(state, key, items, now):
+    first = key not in state
+    old = state.get(key, {})
+    state[key] = {item: old.get(item, 0 if first else now) for item in items}
+    return sorted(item for item, ts in state[key].items() if ts and now - ts < NEW_WINDOW)
+
+def list_procs(uids):
+    procs = []
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            uid = os.stat(f"/proc/{pid}").st_uid
+            if uid not in uids:
+                continue
+            with open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="replace") as f:
+                raw = f.read()
+            fields = raw[raw.rindex(")") + 2:].split()
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                cmd = f.read(4096).replace(b"\0", b" ").decode("utf-8", "replace").strip()
+            procs.append({"pid": pid, "user": uids[uid], "start": fields[19], "ticks": int(fields[11]) + int(fields[12]),
+                          "exe": os.readlink(f"/proc/{pid}/exe"), "cmd": cmd})
+        except (OSError, ValueError, IndexError):
+            continue
+    return procs
+
+def judge_procs(procs, state, now, hz, patterns):
+    old = state.get("procs", {})
+    fresh = {}
+    found = []
+    for p in procs:
+        key = f"{p['pid']}:{p['start']}"
+        since = 0
+        if key in old:
+            ticks, ts, since = old[key]
+            share = (p["ticks"] - ticks) / hz / max(now - ts, 1)
+            since = (since or ts) if share >= CPU_SHARE else 0
+        fresh[key] = [p["ticks"], now, since]
+        if since and now - since >= CPU_SECONDS:
+            found.append((p, "high_cpu"))
+        if p["exe"].endswith(" (deleted)") and not p["exe"].startswith(SYSTEM_PREFIXES):
+            found.append((p, "deleted_file"))
+        if any(rx.search(p["exe"]) or rx.search(p["cmd"]) for rx in patterns):
+            found.append((p, "pattern"))
+    state["procs"] = fresh
+    return found
+
+def add_counts(lines, name, text, pairs, label):
+    add_header(lines, name, "gauge", text)
+    counts = {}
+    for item in pairs:
+        counts[item] = counts.get(item, 0) + 1
+    for item, num in sorted(counts.items()):
+        add_metric(lines, name, num, dict(zip(label, item)))
+
+def audit_procs(lines, state, conf, report):
+    patterns = [re.compile(p) for p in conf.get("process_patterns", [])]
+    found = judge_procs(list_procs(cpanel_uids()), state, time.time(), os.sysconf("SC_CLK_TCK"), patterns)
+    add_counts(lines, "cpanel_audit_processes", "Account programs worth a look", [(p["user"], why) for p, why in found], ("user", "reason"))
+    for p, why in found:
+        report.append(f"process {why}: user={p['user']} pid={p['pid']} exe={ascii(p['exe'])}")
+
+def parse_listeners(text, uids):
+    found = set()
+    for row in text.splitlines()[1:]:
+        cols = row.split()
+        if len(cols) > 7 and cols[3] == "0A" and cols[7].isdigit() and int(cols[7]) in uids:
+            found.add(f"{uids[int(cols[7])]}:{int(cols[1].rsplit(':', 1)[1], 16)}")
+    return found
+
+def audit_ports(lines, state, conf, report):
+    uids = cpanel_uids()
+    items = set()
+    for path in ("/proc/net/tcp", "/proc/net/tcp6"):
+        items |= parse_listeners(read_text(path) or "", uids)
+    new = note_new(state, "ports", items, time.time())
+    add_header(lines, "cpanel_audit_listeners", "gauge", "Ports opened by cPanel accounts")
+    add_metric(lines, "cpanel_audit_listeners", len(items))
+    add_counts(lines, "cpanel_audit_new_listeners", "Ports first opened by an account in the last 24 hours", [(i.split(":")[0],) for i in new], ("user",))
+    report.extend(f"new port: {i}" for i in new)
+
+def audit_cron(lines, state, conf, report):
+    patterns = [re.compile(p) for p in conf.get("cron_patterns", [])]
+    items = {}
+    matched = []
+    for folder in ("/var/spool/cron", "/etc/cron.d"):
+        for name in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
+            path = os.path.join(folder, name)
+            if not stat.S_ISREG(os.lstat(path).st_mode):
+                continue
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                rows = f.read().splitlines()
+            owner = name if folder == "/var/spool/cron" else "system"
+            for num, row in enumerate(rows, 1):
+                row = row.strip()
+                if not row or row.startswith("#"):
+                    continue
+                items[path + ":" + hashlib.sha256(row.encode("utf-8")).hexdigest()[:16]] = (owner, path, num)
+                if any(rx.search(row) for rx in patterns):
+                    matched.append((owner, path, num))
+    new = [items[k] for k in note_new(state, "cron", items, time.time())]
+    add_counts(lines, "cpanel_audit_new_cron_lines", "Cron lines added in the last 24 hours", [(i[0],) for i in new], ("user",))
+    add_counts(lines, "cpanel_audit_cron_matches", "Cron lines that match the local pattern list", [(i[0],) for i in matched], ("user",))
+    report.extend(f"new cron line: {p} line {n}" for _, p, n in new)
+    report.extend(f"cron pattern match: {p} line {n}" for _, p, n in matched)
+
+def audit_root(lines, state, conf, report):
+    groups = [r.split(":") for r in (read_text("/etc/group") or "").splitlines()]
+    folder = "/etc/sudoers.d"
+    items = {
+        "uid0_users": [e.pw_name for e in pwd.getpwall() if e.pw_uid == 0],
+        "wheel_members": [u for g in groups if len(g) > 3 and g[0] == "wheel" for u in g[3].split(",") if u],
+        "sudo_files": [n + (read_text(os.path.join(folder, n)) or "") for n in sorted(os.listdir(folder))] if os.path.isdir(folder) else [],
+        "root_ssh_keys": [r for r in (read_text("/root/.ssh/authorized_keys") or "").splitlines() if r.strip() and not r.startswith("#")],
+        "preload_lines": (read_text("/etc/ld.so.preload") or "").split(),
+    }
+    now = time.time()
+    add_header(lines, "cpanel_audit_root_items", "gauge", "Things that give root rights, by kind")
+    for kind, vals in items.items():
+        add_metric(lines, "cpanel_audit_root_items", len(vals), {"kind": kind})
+    seen = state.setdefault("root", {})
+    add_header(lines, "cpanel_audit_root_changed", "gauge", "1 if this kind changed in the last 24 hours")
+    for kind, vals in items.items():
+        digest = hashlib.sha256("\n".join(sorted(vals)).encode("utf-8")).hexdigest()
+        old = seen.get(kind)
+        if not old:
+            seen[kind] = [digest, 0]
+        elif old[0] != digest:
+            seen[kind] = [digest, now]
+        changed = 1 if seen[kind][1] and now - seen[kind][1] < NEW_WINDOW else 0
+        add_metric(lines, "cpanel_audit_root_changed", changed, {"kind": kind})
+        if changed:
+            report.append(f"root rights changed: {kind}")
+
+def audit_logins(lines, state, conf, report):
+    allow = [ipaddress.ip_network(n) for n in conf.get("root_login_allow", [])]
+    entry = state.setdefault("secure_log", {})
+    now = time.time()
+    hits = [h for h in state.get("root_logins", []) if now - h[0] < NEW_WINDOW]
+    for row in read_new_lines("/var/log/secure", entry):
+        m = re.search(r"sshd\[\d+\]: Accepted \S+ for root from (\S+) port", row)
+        if not m:
+            continue
+        try:
+            addr = ipaddress.ip_address(m.group(1))
+        except ValueError:
+            continue
+        if not any(addr in net for net in allow):
+            hits.append([now, str(addr)])
+    state["root_logins"] = hits[-1000:]
+    add_header(lines, "cpanel_audit_login_list_ready", "gauge", "1 if the server has a list of known root login addresses")
+    add_metric(lines, "cpanel_audit_login_list_ready", 1 if allow else 0)
+    add_header(lines, "cpanel_audit_unknown_root_logins", "gauge", "Root SSH logins in the last 24 hours from an address not on the list")
+    add_metric(lines, "cpanel_audit_unknown_root_logins", len(hits))
+    report.extend(f"root login not on the list: {a}" for a in sorted({h[1] for h in hits}))
+
+def ask_port(port, message):
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=3) as sock:
+            sock.settimeout(3)
+            sock.sendall(message)
+            return sock.recv(64)
+    except OSError:
+        return b""
+
+def audit_services(lines, state, conf, report):
+    checks = (("redis", 6379, b"PING\r\n", b"+PONG"), ("memcached", 11211, b"version\r\n", b"VERSION"))
+    add_header(lines, "cpanel_audit_open_service", "gauge", "1 if a shared service answers any account without a password")
+    for name, port, message, good in checks:
+        is_open = 1 if ask_port(port, message).startswith(good) else 0
+        add_metric(lines, "cpanel_audit_open_service", is_open, {"service": name})
+        if is_open:
+            report.append(f"open without a password: {name} on port {port}")
+
+def audit_protection(lines, state, conf, report):
+    result = {}
+    csf = read_text("/etc/csf/csf.conf")
+    if csf:
+        testing = re.search(r'^TESTING\s*=\s*"(\d+)"', csf, re.M)
+        block = re.search(r'^SMTP_BLOCK\s*=\s*"(\d+)"', csf, re.M)
+        result["csf"] = 0 if os.path.exists("/etc/csf/csf.disable") or not testing or testing.group(1) != "0" else 1
+        result["smtp_block"] = 1 if block and block.group(1) == "1" else 0
+    modsec = re.findall(r'^\s*SecRuleEngine\s+"?(\w+)"?', read_text("/etc/apache2/conf.d/modsec/modsec2.cpanel.conf") or "", re.M)
+    if modsec:
+        result["modsecurity"] = 1 if modsec[-1].lower() == "on" else 0
+    add_header(lines, "cpanel_audit_protection_on", "gauge", "1 if this protection is switched on")
+    for name, val in sorted(result.items()):
+        add_metric(lines, "cpanel_audit_protection_on", val, {"name": name})
+        if not val:
+            report.append(f"protection off: {name}")
+
+def run_any(cmd, timeout, good=(0,)):
+    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=timeout)
+    if res.returncode not in good:
+        raise RuntimeError(f"{cmd[0]} rc={res.returncode}: {res.stderr.strip()[:200]}")
+    return res.stdout
+
+def audit_versions(lines, state, conf, report):
+    entry = state.get("versions") or {}
+    if time.time() - entry.get("ts", 0) >= PACKAGE_INTERVAL:
+        found = []
+        for row in run_cmd(["rpm", "-qa", "--qf", "%{NAME}\\t%{VERSION}-%{RELEASE}\\n"], timeout=60).splitlines():
+            name, _, version = row.partition("\t")
+            if PACKAGE_RE.match(name):
+                found.append([name, version])
+        for name, path in (("cpanel", "/usr/local/cpanel/version"), ("litespeed", "/usr/local/lsws/VERSION"), ("csf", "/etc/csf/version.txt")):
+            version = (read_text(path) or "").strip()
+            if version:
+                found.append([name, version.split()[0]])
+        found.append(["kernel running", os.uname().release])
+        entry = {"ts": time.time(), "data": sorted(set(map(tuple, found)))}
+        state["versions"] = entry
+    add_header(lines, "cpanel_software_version_info", "gauge", "Installed software, version in the label")
+    for name, version in entry["data"]:
+        add_metric(lines, "cpanel_software_version_info", 1, {"name": name, "version": version})
+
+def audit_updates(lines, state, conf, report):
+    entry = state.get("updates") or {}
+    if time.time() - entry.get("ts", 0) >= PACKAGE_INTERVAL:
+        state["updates"] = {"ts": time.time()}
+        base = ["dnf", "-q", "-C"]
+        listed = run_any(base + ["check-update"], 180, (0, 100)).split("Obsoleting Packages")[0]
+        waiting = [r for r in listed.splitlines() if re.match(r"^\S+\.(?:x86_64|noarch|i686)\s+\S+\s+\S+", r)]
+        security = {r.split()[-1] for r in run_any(base + ["updateinfo", "list", "--security"], 180).splitlines() if len(r.split()) >= 3}
+        entry = {"ts": time.time(), "all": len(waiting), "security": len(security)}
+        state["updates"] = entry
+    if "all" not in entry:
+        raise RuntimeError("the last update check failed, next try within 6 hours")
+    add_header(lines, "cpanel_updates_waiting", "gauge", "Package updates waiting, from the server's own saved lists")
+    add_metric(lines, "cpanel_updates_waiting", entry["all"], {"kind": "all"})
+    add_metric(lines, "cpanel_updates_waiting", entry["security"], {"kind": "security"})
+
+AUDIT_TASKS = (
+    ("processes", audit_procs), ("ports", audit_ports), ("cron", audit_cron), ("root", audit_root),
+    ("logins", audit_logins), ("services", audit_services), ("protection", audit_protection),
+    ("versions", audit_versions), ("updates", audit_updates),
+)
+
+def write_private(path, lines):
+    tmp = path + ".tmp"
+    if os.path.exists(tmp):
+        os.remove(tmp)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    os.replace(tmp, path)
+
+def run_audit():
+    os.makedirs(OUT_DIR, exist_ok=True)
+    os.makedirs(STATE_DIR, exist_ok=True)
+    os.chmod(STATE_DIR, 0o700)
+    os.umask(0o077)
+    with open(os.path.join(STATE_DIR, "audit.lock"), "w") as lf:
+        try:
+            fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 0
+        state_path = os.path.join(STATE_DIR, "audit_state.json")
+        state = load_state(state_path)
+        lines, report, errors, conf = [], [], {}, {}
+        try:
+            conf = audit_conf()
+            errors["audit_conf"] = 0
+        except (OSError, ValueError) as exc:
+            errors["audit_conf"] = 1
+            report.append(f"cannot read {AUDIT_CONF}: {exc}")
+        for mod, fn in AUDIT_TASKS:
+            part = []
+            try:
+                fn(part, state, conf, report)
+                lines.extend(part)
+                errors["audit_" + mod] = 0
+            except Exception as exc:
+                errors["audit_" + mod] = 1
+                report.append(f"check failed: {mod}: {exc}")
+        save_state(state_path, state)
+        locked = metrics_locked()
+        values = [l for l in lines if not l.startswith("# ")]
+        write_private(AUDIT_REPORT, [time.strftime("%Y-%m-%d %H:%M:%S %z"), f"metrics page has a password: {'yes' if locked else 'no'}"] + report + [""] + values)
+        out = lines if locked else []
+        add_header(out, "cpanel_audit_published", "gauge", "1 if security metrics are published, 0 while the metrics page has no password")
+        add_metric(out, "cpanel_audit_published", 1 if locked else 0)
+        if locked:
+            add_header(out, "cpanel_collector_error", "gauge", "1 if collector module failed on last run")
+            for mod, code in sorted(errors.items()):
+                add_metric(out, "cpanel_collector_error", code, {"module": mod})
+        add_header(out, "cpanel_collector_last_run_timestamp_seconds", "gauge", "Unix timestamp of last collector run")
+        add_metric(out, "cpanel_collector_last_run_timestamp_seconds", int(time.time()), {"mode": "audit"})
+        write_private(os.path.join(OUT_DIR, "cpanel_audit.prom"), out)
+    return 0
+
 def run_mode(mode):
     os.makedirs(OUT_DIR, exist_ok=True)
     os.makedirs(STATE_DIR, exist_ok=True)
@@ -1117,8 +1587,15 @@ def run_mode(mode):
                 ("rbl", lambda: collect_rbl(lines)),
             )
             out_file = os.path.join(OUT_DIR, "cpanel_slow.prom")
+        elif mode == "health":
+            tasks = (
+                ("mysql", lambda: collect_mysql(lines)),
+                ("backups", lambda: collect_backups(lines)),
+                ("tls", lambda: collect_tls(lines)),
+            )
+            out_file = os.path.join(OUT_DIR, "cpanel_health.prom")
         else:
-            print(f"usage: {sys.argv[0]} fast|slow|rbl", file=sys.stderr)
+            print(f"usage: {sys.argv[0]} fast|slow|health|audit|rbl", file=sys.stderr)
             return 2
         for mod, fn in tasks:
             try:
@@ -1141,6 +1618,8 @@ if __name__ == "__main__":
     mode = sys.argv[1] if len(sys.argv) > 1 else ""
     if mode == "rbl":
         sys.exit(run_rbl_now())
+    if mode == "audit":
+        sys.exit(run_audit())
     sys.exit(run_mode(mode))
 PYEOF
 
@@ -1150,14 +1629,18 @@ chmod 700 /usr/local/sbin/cpanel_prom_metrics.py
 cat <<'EOF' > /etc/cron.d/cpanel_prom_metrics
 * * * * * root /usr/bin/python3 /usr/local/sbin/cpanel_prom_metrics.py fast >/dev/null 2>&1
 */5 * * * * root /usr/bin/python3 /usr/local/sbin/cpanel_prom_metrics.py slow >/dev/null 2>&1
+2-59/5 * * * * root nice -n 10 ionice -c 3 /usr/bin/python3 /usr/local/sbin/cpanel_prom_metrics.py health >/dev/null 2>&1
+3-59/5 * * * * root nice -n 10 ionice -c 3 /usr/bin/python3 /usr/local/sbin/cpanel_prom_metrics.py audit >/dev/null 2>&1
 EOF
 chmod 644 /etc/cron.d/cpanel_prom_metrics
 
 /usr/bin/python3 /usr/local/sbin/cpanel_prom_metrics.py fast
 /usr/bin/python3 /usr/local/sbin/cpanel_prom_metrics.py slow
+/usr/bin/python3 /usr/local/sbin/cpanel_prom_metrics.py health
+/usr/bin/python3 /usr/local/sbin/cpanel_prom_metrics.py audit
 
 echo "===== $(hostname) ====="
 systemctl is-active node_exporter
-curl -s http://127.0.0.1:9100/metrics | grep -E "^(node_textfile_scrape_error|cpanel_collector_error|cpanel_imunify360_|cpanel_lfd_blocks_total|cpanel_php_workers_total|cpanel_rbl_)"
+curl -s http://127.0.0.1:9100/metrics | grep -E "^(node_textfile_scrape_error|cpanel_collector_error|cpanel_imunify360_|cpanel_lfd_blocks_total|cpanel_php_workers_total|cpanel_rbl_|cpanel_mysql_|cpanel_backup_|cpanel_tls_certificates|cpanel_audit_published)"
 curl -s http://127.0.0.1:9100/metrics | grep -c "^node_systemd_unit_state"
 grep -E "^TCP_IN" /etc/csf/csf.conf | grep -o "9100" && echo "WARNING: 9100 is open to everyone in CSF TCP_IN"
