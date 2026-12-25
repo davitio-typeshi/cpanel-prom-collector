@@ -1302,15 +1302,46 @@ def collect_tls(lines):
     for _, name in soon:
         add_metric(lines, "cpanel_tls_expiry_timestamp_seconds", certs[name][1], {"domain": name})
 
+# Exit code 7 = no address answered. Any other code, a crash included, counts as open
+PORT_PROBE = """import socket, sys
+for ip in sys.argv[1:]:
+    try:
+        socket.create_connection((ip, 9100), 5).close()
+    except OSError:
+        continue
+    sys.exit(3)
+sys.exit(7)
+"""
+
+def drop_root():
+    os.setgroups([])
+    os.setgid(65534)
+    os.setuid(65534)
+
+def closed_to_accounts():
+    # Try the port as an ordinary user, on every local address an account could use
+    ips = ["127.0.0.1", "::1"]
+    main_ip = read_text("/var/cpanel/mainip").strip()
+    if main_ip:
+        ips.append(main_ip)
+    try:
+        res = subprocess.run([sys.executable, "-I", "-c", PORT_PROBE] + ips, cwd="/", preexec_fn=drop_root,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return res.returncode == 7
+
 def metrics_locked():
+    # Safe to publish: the page asks for a password, or it works for root and ordinary users cannot open it
     conn = http.client.HTTPConnection("127.0.0.1", 9100, timeout=10)
     try:
-        conn.request("GET", "/metrics")
-        return conn.getresponse().status == 401
+        conn.request("HEAD", "/")
+        status = conn.getresponse().status
     except (OSError, http.client.HTTPException):
         return False
     finally:
         conn.close()
+    return status == 401 or (status == 200 and closed_to_accounts())
 
 def audit_conf():
     if not os.path.exists(AUDIT_CONF):
@@ -1404,6 +1435,10 @@ def audit_ports(lines, state, conf, report):
     items = set()
     for path in ("/proc/net/tcp", "/proc/net/tcp6"):
         items |= parse_listeners(read_text(path) or "", uids)
+    # Count only ports also open on the run before: FTP transfers open one for a moment
+    before = set(state.get("ports_open", items))
+    state["ports_open"] = sorted(items)
+    items &= before
     new = note_new(state, "ports", items, time.time())
     add_header(lines, "cpanel_audit_listeners", "gauge", "Ports opened by cPanel accounts")
     add_metric(lines, "cpanel_audit_listeners", len(items))
@@ -1801,9 +1836,9 @@ def run_audit():
         save_state(state_path, state)
         locked = metrics_locked()
         values = [l for l in lines if not l.startswith("# ")]
-        write_private(AUDIT_REPORT, [time.strftime("%Y-%m-%d %H:%M:%S %z"), f"metrics page has a password: {'yes' if locked else 'no'}"] + report + [""] + values)
+        write_private(AUDIT_REPORT, [time.strftime("%Y-%m-%d %H:%M:%S %z"), f"metrics page is closed to client accounts: {'yes' if locked else 'no'}"] + report + [""] + values)
         out = lines if locked else []
-        add_header(out, "cpanel_audit_published", "gauge", "1 if security metrics are published, 0 while the metrics page has no password")
+        add_header(out, "cpanel_audit_published", "gauge", "1 if security metrics are published, 0 while client accounts can open the metrics page")
         add_metric(out, "cpanel_audit_published", 1 if locked else 0)
         if locked:
             add_header(out, "cpanel_collector_error", "gauge", "1 if collector module failed on last run")
