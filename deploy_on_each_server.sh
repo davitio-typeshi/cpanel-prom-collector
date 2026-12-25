@@ -22,6 +22,7 @@ rm -f /var/lib/node_exporter/state/restart.conf.prev
 cat <<'PYEOF' > /usr/local/sbin/cpanel_prom_metrics.py
 import calendar
 import fcntl
+import glob
 import hashlib
 import http.client
 import ipaddress
@@ -36,6 +37,7 @@ import struct
 import subprocess
 import sys
 import time
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 OUT_DIR = "/var/lib/node_exporter/textfile_collector"
@@ -221,6 +223,28 @@ def collect_exim_queue(lines):
         add_header(lines, "cpanel_exim_queue_active", "gauge", "Active messages in Exim queue")
         add_metric(lines, "cpanel_exim_queue_active", max(0, total - frozen))
 
+MAIL_PROVIDERS = (
+    ("Gmail", re.compile(r" H=\S*\.google(?:mail)?\.com ", re.I)),
+    ("Microsoft", re.compile(r" H=\S*\.(?:outlook|hotmail)\.com ", re.I)),
+    ("Yahoo", re.compile(r" H=\S*\.yahoodns\.net ", re.I)),
+)
+REFUSED_RE = re.compile(r"\b[45]\.7\.\d|S3150|S3140|reputation|unsolicited|block ?list|spam|TSS\d\d|rate.limit", re.I)
+
+def count_refusal(line, refused):
+    for provider, rx in MAIL_PROVIDERS:
+        m = rx.search(line)
+        if m:
+            if REFUSED_RE.search(line[m.end():]):
+                refused[provider] = refused.get(provider, 0) + 1
+            return
+
+def most_domains_one_ip(smtp_ips):
+    domains = {}
+    for acct, ips in smtp_ips.items():
+        for ip in ips:
+            domains.setdefault(ip, set()).add(acct.rsplit("@", 1)[-1])
+    return max((len(d) for d in domains.values()), default=0)
+
 def collect_exim_log(lines, state):
     if not os.path.isfile("/var/log/exim_mainlog"):
         return
@@ -230,6 +254,9 @@ def collect_exim_log(lines, state):
     smtp_sent = exim_state.setdefault("smtp_sent", {})
     smtp_ips = exim_state.setdefault("smtp_ips", {})
     deferred_ids = exim_state.setdefault("deferred_ids", {})
+    refused = exim_state.setdefault("refused", {})
+    for provider, _ in MAIL_PROVIDERS:
+        refused.setdefault(provider, 0)
     now = int(time.time())
     for k in ("accepted", "delivered", "deferred", "deferred_msgs", "failed", "bounces_in", "rejected", "auth_failed_535"):
         counters.setdefault(k, 0)
@@ -281,8 +308,10 @@ def collect_exim_log(lines, state):
                 if mid and mid not in deferred_ids:
                     counters["deferred_msgs"] += 1
                     deferred_ids[mid] = now
+                    count_refusal(line, refused)
             elif " ** " in line:
                 counters["failed"] += 1
+                count_refusal(line, refused)
             if "rejected " in line:
                 counters["rejected"] += 1
             low = line.lower()
@@ -323,6 +352,12 @@ def collect_exim_log(lines, state):
                "Distinct client IPs that sent mail through each SMTP login in the last 24h, top 40")
     for acct, ips in sorted(smtp_ips.items(), key=lambda x: len(x[1]), reverse=True)[:40]:
         add_metric(lines, "cpanel_exim_smtp_auth_ips_24h", len(ips), {"account": acct})
+    add_header(lines, "cpanel_exim_refused_total", "counter", "Mail refused by a big provider for spam or reputation reasons")
+    for provider, v in sorted(refused.items()):
+        add_metric(lines, "cpanel_exim_refused_total", v, {"provider": provider})
+    add_header(lines, "cpanel_exim_smtp_auth_domains_one_ip_24h", "gauge",
+               "Most mail domains that one address logged in to and sent from in the last 24h")
+    add_metric(lines, "cpanel_exim_smtp_auth_domains_one_ip_24h", most_domains_one_ip(smtp_ips))
 
 def collect_litespeed(lines):
     if not os.path.isdir("/tmp/lshttpd"):
@@ -1098,6 +1133,12 @@ BACKUP_INTERVAL = 900
 BACKUP_JOB_CAP = 50
 PACKAGE_INTERVAL = 6 * 3600
 NEW_WINDOW = 86400
+SUSPENDED_DIR = "/var/cpanel/suspended"
+FTP_DIR = "/etc/proftpd"
+TOKEN_DIR = "/var/cpanel/authn/api_tokens_v2/cpanel"
+SITES_INTERVAL = 3600
+BIG_LOG_BYTES = 1024 ** 3
+BIG_LOG_CAP = 30
 BUSY_LOAD_PER_CORE = 1.5
 BUSY_MAX_WAIT = 4
 SPREAD_SECONDS = 50
@@ -1343,7 +1384,9 @@ def add_counts(lines, name, text, pairs, label):
 
 def audit_procs(lines, state, conf, report):
     patterns = [re.compile(p) for p in conf.get("process_patterns", [])]
-    found = judge_procs(list_procs(cpanel_uids()), state, time.time(), os.sysconf("SC_CLK_TCK"), patterns)
+    procs = list_procs(cpanel_uids())
+    found = judge_procs(procs, state, time.time(), os.sysconf("SC_CLK_TCK"), patterns)
+    found += [(p, "suspended_account") for p in procs if os.path.exists(os.path.join(SUSPENDED_DIR, p["user"]))]
     add_counts(lines, "cpanel_audit_processes", "Account programs worth a look", [(p["user"], why) for p, why in found], ("user", "reason"))
     for p, why in found:
         report.append(f"process {why}: user={p['user']} pid={p['pid']} exe={ascii(p['exe'])}")
@@ -1518,7 +1561,200 @@ def audit_updates(lines, state, conf, report):
     add_metric(lines, "cpanel_updates_waiting", entry["all"], {"kind": "all"})
     add_metric(lines, "cpanel_updates_waiting", entry["security"], {"kind": "security"})
 
+def read_user_file(path, cap=262144):
+    # Files in client folders: no links, no pipes, limited size
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    except OSError:
+        return ""
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return ""
+        return f.read(cap).decode("utf-8", "replace")
+
+def file_size(path):
+    try:
+        st = os.lstat(path)
+        return st.st_size if stat.S_ISREG(st.st_mode) else None
+    except OSError:
+        return None
+
+def load_sites():
+    # /etc/userdatadomains, "domain: user==owner==type==main domain==folder==...", one entry per folder
+    sites = {}
+    for row in read_text("/etc/userdatadomains").splitlines():
+        parts = row.partition(": ")[2].split("==")
+        if len(parts) > 4 and parts[4].startswith("/") and not os.path.exists(os.path.join(SUSPENDED_DIR, parts[0])):
+            php = re.search(r"\b(?:ea|alt)-php\d+", row)
+            sites[parts[4]] = (parts[0], php.group(0) if php else "")
+    return [(user, folder, php) for folder, (user, php) in sorted(sites.items())]
+
+def wp_release_states():
+    with urllib.request.urlopen("https://api.wordpress.org/core/stable-check/1.0/", timeout=20) as res:
+        return json.loads(res.read(1048576).decode("utf-8"))
+
+def next_is_vulnerable(version):
+    m = re.match(r"^(\d+)\.(\d+)\.(\d+)", version)
+    if not m:
+        return False
+    major, minor, patch = map(int, m.groups())
+    fixed = {(15, 0): 5, (15, 1): 9, (15, 2): 6, (15, 3): 6, (15, 4): 8, (15, 5): 7, (16, 0): 7}
+    return patch < fixed.get((major, minor), 0)
+
+def wp_admin_ids(installs):
+    # Names come from client files: only plain letters, digits and _ ever reach the query
+    sql = []
+    for num, (_, db, prefix) in enumerate(installs):
+        if re.match(r"^[A-Za-z0-9_]+$", db) and re.match(r"^[A-Za-z0-9_]+$", prefix):
+            sql.append(f"SELECT {num}, user_id FROM `{db}`.`{prefix}usermeta` WHERE meta_key='{prefix}capabilities' "
+                       "AND meta_value LIKE '%\"administrator\"%';")
+    bin_path = shutil.which("mysql") or shutil.which("mariadb")
+    if not sql or not bin_path:
+        return {}
+    res = subprocess.run([bin_path, "-N", "-B", "-f"], input="\n".join(sql), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                         universal_newlines=True, timeout=180)
+    found = {}
+    for row in res.stdout.splitlines():
+        num, _, uid = row.partition("\t")
+        if num.isdigit() and uid.isdigit():
+            user, db, prefix = installs[int(num)]
+            found.setdefault(f"{user}|{db}.{prefix}", set()).add(uid)
+    return found
+
+def remember_admins(old, found, now):
+    # A site that gave no answer keeps its old list, so a short database fault does not make every admin "new"
+    result = {k: v for k, v in old.items() if k.rsplit("|", 1)[0] not in found}
+    known = {k.rsplit("|", 1)[0] for k in old}
+    for site, uids in found.items():
+        for uid in uids:
+            key = f"{site}|{uid}"
+            result[key] = old.get(key, now if site in known else 0)
+    return result
+
+def scan_sites(state):
+    sites = load_sites()
+    try:
+        releases = wp_release_states()
+    except (OSError, ValueError):
+        releases = {}
+    data = {"wp": {}, "insecure": [], "next": [], "empty": [], "php": {}}
+    installs = []
+    for user, folder, php in sites:
+        if php:
+            data["php"][php] = data["php"].get(php, 0) + 1
+        if file_size(os.path.join(folder, "index.php")) == 0 and not any(
+                file_size(os.path.join(folder, n)) for n in ("index.html", "index.htm")):
+            data["empty"].append([user, folder])
+        m = re.search(r"^\s*\$wp_version\s*=\s*['\"]([0-9][\w.\-]*)['\"]", read_user_file(os.path.join(folder, "wp-includes/version.php")), re.M)
+        if not m:
+            continue
+        kind = releases.get(m.group(1), "unknown")
+        kind = kind if kind in ("latest", "outdated", "insecure") else "unknown"
+        data["wp"][kind] = data["wp"].get(kind, 0) + 1
+        if kind == "insecure":
+            data["insecure"].append([user, folder, m.group(1)])
+        conf = read_user_file(os.path.join(folder, "wp-config.php"))
+        db = re.search(r"^\s*define\(\s*['\"]DB_NAME['\"]\s*,\s*['\"]([^'\"]+)['\"]", conf, re.M)
+        prefix = re.search(r"^\s*\$table_prefix\s*=\s*['\"]([^'\"]+)['\"]", conf, re.M)
+        if db and prefix:
+            installs.append((user, db.group(1), prefix.group(1)))
+    for user in sorted({s[0] for s in sites}):
+        for path in glob.glob(f"/home/{glob.escape(user)}/*/node_modules/next/package.json"):
+            m = re.search(r'"version"\s*:\s*"([^"]+)"', read_user_file(path))
+            if m and next_is_vulnerable(m.group(1)):
+                data["next"].append([user, path, m.group(1)])
+    state["wp_admins"] = remember_admins(state.get("wp_admins", {}), wp_admin_ids(installs), time.time())
+    return data
+
+def audit_sites(lines, state, conf, report):
+    entry = state.get("sites") or {}
+    if is_due(entry, SITES_INTERVAL):
+        state["sites"] = {"ts": time.time()}
+        entry = {"ts": time.time(), "data": scan_sites(state)}
+        state["sites"] = entry
+    if "data" not in entry:
+        raise RuntimeError("the last website check failed, next try within an hour")
+    data = entry["data"]
+    now = time.time()
+    new = sorted(k for k, ts in state.get("wp_admins", {}).items() if ts and now - ts < NEW_WINDOW)
+    add_header(lines, "cpanel_audit_wordpress_sites", "gauge", "WordPress sites by release state, from wordpress.org's list")
+    for kind in ("latest", "outdated", "insecure", "unknown"):
+        add_metric(lines, "cpanel_audit_wordpress_sites", data["wp"].get(kind, 0), {"state": kind})
+    add_counts(lines, "cpanel_audit_wordpress_insecure", "WordPress sites on a version marked insecure", [(r[0],) for r in data["insecure"]], ("user",))
+    add_counts(lines, "cpanel_audit_new_wordpress_admins", "WordPress administrators added in the last 24 hours", [(k.split("|")[0],) for k in new], ("user",))
+    add_counts(lines, "cpanel_audit_nextjs_vulnerable", "Next.js apps open to CVE-2025-55182", [(r[0],) for r in data["next"]], ("user",))
+    add_counts(lines, "cpanel_audit_empty_home_pages", "Sites whose index.php is empty", [(r[0],) for r in data["empty"]], ("user",))
+    add_counts(lines, "cpanel_audit_php_sites", "Sites per PHP version", [(v,) for v, n in data["php"].items() for _ in range(n)], ("version",))
+    report.extend(f"insecure WordPress {ascii(v)}: {ascii(p)}" for _, p, v in data["insecure"])
+    report.extend(f"new WordPress administrator: account|database|user ID {k}" for k in new)
+    report.extend(f"Next.js {ascii(v)} open to CVE-2025-55182: {ascii(p)}" for _, p, v in data["next"])
+    report.extend(f"empty home page: {ascii(p)}" for _, p in data["empty"])
+
+def audit_access(lines, state, conf, report):
+    ftp = set()
+    for name in os.listdir(FTP_DIR) if os.path.isdir(FTP_DIR) else []:
+        for row in read_user_file(os.path.join(FTP_DIR, name)).splitlines():
+            login = row.split(":", 1)[0].strip()
+            if login and login not in (name, name + "_logs"):
+                ftp.add(f"{name}:{login}")
+    tokens = set()
+    for name in os.listdir(TOKEN_DIR) if os.path.isdir(TOKEN_DIR) else []:
+        if name.endswith(".json"):
+            found = load_state(os.path.join(TOKEN_DIR, name)).get("tokens") or {}
+            tokens |= {f"{name[:-5]}:{hashlib.sha256(str(t).encode('utf-8')).hexdigest()[:16]}" for t in found}
+    now = time.time()
+    for kind, items, text in (("ftp_users", ftp, "FTP users"), ("api_tokens", tokens, "cPanel API tokens")):
+        new = note_new(state, kind, items, now)
+        add_counts(lines, f"cpanel_audit_new_{kind}", f"{text} added in the last 24 hours", [(i.split(":")[0],) for i in new], ("user",))
+        report.extend(f"new in {kind}: {ascii(i)}" for i in new)
+
+def license_checks():
+    result = {}
+    for name, cmd in (("CloudLinux", ["cldetect", "--check-license"]), ("KernelCare", ["kcarectl", "--license-info"]),
+                      ("Imunify", ["imunify360-agent", "rstatus"])):
+        bin_path = shutil.which(cmd[0]) or shutil.which(cmd[0], path="/usr/sbin:/usr/bin:/usr/local/bin:/usr/local/sbin")
+        if not bin_path:
+            continue
+        try:
+            res = subprocess.run([bin_path] + cmd[1:], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, timeout=60)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        text = res.stdout.lower()
+        good = res.returncode == 0
+        if name == "KernelCare":
+            good = "license" in text and "no valid" not in text and "not found" not in text and "expired" not in text
+        elif name == "CloudLinux":
+            good = good and "ok" in text.split()
+        result[name] = 1 if good else 0
+    return result
+
+def collect_licenses(lines):
+    data = load_json_cache("licenses", PACKAGE_INTERVAL)
+    if data is None:
+        data = license_checks()
+        save_json_cache("licenses", data)
+    add_header(lines, "cpanel_license_ok", "gauge", "1 if the license check passed, 0 if it did not")
+    for name, val in sorted(data.items()):
+        add_metric(lines, "cpanel_license_ok", val, {"name": name})
+
+def collect_big_logs(lines):
+    data = load_json_cache("big_logs", PACKAGE_INTERVAL)
+    if data is None:
+        found = {}
+        for user, folder, _ in load_sites():
+            paths = [os.path.join(folder, "error_log"), os.path.join(folder, "wp-content/debug.log")]
+            for path in paths + glob.glob(f"/home/{glob.escape(user)}/logs/*.log"):
+                size = file_size(path) or 0
+                if size >= BIG_LOG_BYTES:
+                    found[(user, os.path.basename(path))] = max(size, found.get((user, os.path.basename(path)), 0))
+        data = sorted(([size, user, name] for (user, name), size in found.items()), reverse=True)[:BIG_LOG_CAP]
+        save_json_cache("big_logs", data)
+    add_header(lines, "cpanel_big_log_bytes", "gauge", "Log files over 1 GB in client accounts")
+    for size, user, name in data:
+        add_metric(lines, "cpanel_big_log_bytes", size, {"user": user, "file": name})
+
 AUDIT_TASKS = (
+    ("sites", audit_sites), ("access", audit_access),
     ("processes", audit_procs), ("ports", audit_ports), ("cron", audit_cron), ("root", audit_root),
     ("logins", audit_logins), ("services", audit_services), ("protection", audit_protection),
     ("versions", audit_versions), ("updates", audit_updates),
@@ -1616,6 +1852,8 @@ def run_mode(mode):
                 ("mysql", lambda: collect_mysql(lines)),
                 ("backups", lambda: collect_backups(lines)),
                 ("tls", lambda: collect_tls(lines)),
+                ("licenses", lambda: collect_licenses(lines)),
+                ("big_logs", lambda: collect_big_logs(lines)),
             )
             out_file = os.path.join(OUT_DIR, "cpanel_health.prom")
         else:
