@@ -1132,6 +1132,7 @@ TLS_LIST_CAP = 30
 BACKUP_INTERVAL = 900
 BACKUP_JOB_CAP = 50
 PACKAGE_INTERVAL = 6 * 3600
+UPDATES_RETRY = 3600
 NEW_WINDOW = 86400
 SUSPENDED_DIR = "/var/cpanel/suspended"
 FTP_DIR = "/etc/proftpd"
@@ -1582,16 +1583,22 @@ def audit_versions(lines, state, conf, report):
 
 def audit_updates(lines, state, conf, report):
     entry = state.get("updates") or {}
-    if is_due(entry, PACKAGE_INTERVAL):
+    if is_due(entry, PACKAGE_INTERVAL if "all" in entry else UPDATES_RETRY):
         state["updates"] = {"ts": time.time()}
         base = ["dnf", "-q", "-C"]
-        listed = run_any(base + ["check-update"], 180, (0, 100)).split("Obsoleting Packages")[0]
+        try:
+            listed = run_any(base + ["check-update"], 180, (0, 100))
+        except RuntimeError:
+            # No saved lists on this server: let dnf download them. Installs nothing
+            base = ["dnf", "-q"]
+            listed = run_any(base + ["check-update"], 300, (0, 100))
+        listed = listed.split("Obsoleting Packages")[0]
         waiting = [r for r in listed.splitlines() if re.match(r"^\S+\.(?:x86_64|noarch|i686)\s+\S+\s+\S+", r)]
         security = {r.split()[-1] for r in run_any(base + ["updateinfo", "list", "--security"], 180).splitlines() if len(r.split()) >= 3}
         entry = {"ts": time.time(), "all": len(waiting), "security": len(security)}
         state["updates"] = entry
     if "all" not in entry:
-        raise RuntimeError("the last update check failed, next try within 6 hours")
+        raise RuntimeError("the last update check failed, next try within an hour")
     add_header(lines, "cpanel_updates_waiting", "gauge", "Package updates waiting, from the server's own saved lists")
     add_metric(lines, "cpanel_updates_waiting", entry["all"], {"kind": "all"})
     add_metric(lines, "cpanel_updates_waiting", entry["security"], {"kind": "security"})
