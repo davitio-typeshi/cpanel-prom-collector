@@ -1017,6 +1017,8 @@ def closed_to_accounts():
     return res.returncode == 7
 
 def metrics_locked():
+    if only_own_address():
+        return closed_to_accounts()
     # Safe to publish: the page asks for a password, or it works for root and ordinary users cannot open it
     conn = http.client.HTTPConnection("127.0.0.1", 9100, timeout=10)
     try:
@@ -1599,6 +1601,17 @@ def read_conf(path):
             conf[key.strip()] = val.strip()
     return conf
 
+def only_own_address():
+    # True when port 9100 is open, but only on a public address of this server (www5, www46 to www49).
+    # There even root cannot open the page, because the firewall lets only Prometheus in
+    found = []
+    for path in ("/proc/net/tcp", "/proc/net/tcp6"):
+        for row in (read_text(path) or "").splitlines()[1:]:
+            cols = row.split()
+            if len(cols) > 3 and cols[3] == "0A" and cols[1].endswith(":238C"):
+                found.append(cols[1].split(":")[0])
+    # Eight hex digits is IPv4, the last two are its first number: 00000000 is every address, 7F is this server only
+    return bool(found) and all(len(a) == 8 and a != "00000000" and not a.endswith("7F") for a in found)
 def da_users():
     names = os.listdir(DA_USERS) if os.path.isdir(DA_USERS) else []
     return sorted(n for n in names if USER_RE.match(n) and os.path.isfile(os.path.join(DA_USERS, n, "user.conf")))
