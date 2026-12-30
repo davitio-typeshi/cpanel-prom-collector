@@ -1585,23 +1585,28 @@ def audit_updates(lines, state, conf, report):
     entry = state.get("updates") or {}
     if is_due(entry, PACKAGE_INTERVAL if "all" in entry else UPDATES_RETRY):
         state["updates"] = {"ts": time.time()}
-        base = ["dnf", "-q", "-C"]
+        # CentOS 7 has only yum, and no list of security updates: that number stays unknown there, never 0
+        tool = "yum" if shutil.which("yum") and not shutil.which("dnf") else "dnf"
+        base = [tool, "-q", "-C"]
         try:
             listed = run_any(base + ["check-update"], 180, (0, 100))
         except RuntimeError:
-            # No saved lists on this server: let dnf download them. Installs nothing
-            base = ["dnf", "-q"]
+            # No saved lists on this server: let it download them. Installs nothing
+            base = [tool, "-q"]
             listed = run_any(base + ["check-update"], 300, (0, 100))
         listed = listed.split("Obsoleting Packages")[0]
         waiting = [r for r in listed.splitlines() if re.match(r"^\S+\.(?:x86_64|noarch|i686)\s+\S+\s+\S+", r)]
-        security = {r.split()[-1] for r in run_any(base + ["updateinfo", "list", "--security"], 180).splitlines() if len(r.split()) >= 3}
-        entry = {"ts": time.time(), "all": len(waiting), "security": len(security)}
+        entry = {"ts": time.time(), "all": len(waiting)}
+        if tool == "dnf":
+            rows = run_any(base + ["updateinfo", "list", "--security"], 180).splitlines()
+            entry["security"] = len({r.split()[-1] for r in rows if len(r.split()) >= 3})
         state["updates"] = entry
     if "all" not in entry:
         raise RuntimeError("the last update check failed, next try within an hour")
     add_header(lines, "cpanel_updates_waiting", "gauge", "Package updates waiting, from the server's own saved lists")
     add_metric(lines, "cpanel_updates_waiting", entry["all"], {"kind": "all"})
-    add_metric(lines, "cpanel_updates_waiting", entry["security"], {"kind": "security"})
+    if "security" in entry:
+        add_metric(lines, "cpanel_updates_waiting", entry["security"], {"kind": "security"})
 
 def read_user_file(path, cap=262144):
     # Files in client folders: no links, no pipes, limited size
